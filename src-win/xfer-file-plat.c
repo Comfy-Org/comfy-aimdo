@@ -39,8 +39,21 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, v
             if (!ok && !HasOverlappedIoCompleted(&overlapped)) {
                 /* A failed wait can leave the request and its buffer in use. */
                 can_retry = false;
-                CancelIoEx(handle, &overlapped);
+                ULONGLONG cancel_start = GetTickCount64();
+                if (!CancelIoEx(handle, &overlapped)) {
+                    DWORD cancel_err = GetLastError();
+                    if (cancel_err != ERROR_NOT_FOUND) {
+                        log(WARNING, "%s: CancelIoEx failed error=%lu wait_error=%lu offset=%llu size=%lu\n",
+                            __func__, cancel_err, err, (ull)(offset + done), requested);
+                    }
+                }
+                bool reported_pending = false;
                 while (!HasOverlappedIoCompleted(&overlapped)) {
+                    if (!reported_pending && GetTickCount64() - cancel_start >= 5000) {
+                        log(WARNING, "%s: I/O still pending after cancellation request wait_error=%lu offset=%llu size=%lu\n",
+                            __func__, err, (ull)(offset + done), requested);
+                        reported_pending = true;
+                    }
                     Sleep(1);
                 }
             }
@@ -62,6 +75,10 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, v
             log(AIMDO_LOG_ERROR, "%s: zero-byte transfer handle=%p offset=%llu size=%lu\n",
                 __func__, (void *)handle, (ull)(offset + done), requested);
             return false;
+        }
+        if (retried_read) {
+            log(INFO, "%s: read retry recovered error=%lu offset=%llu size=%lu bytes_read=%lu\n",
+                __func__, (DWORD)ERROR_NO_SYSTEM_RESOURCES, (ull)(offset + done), requested, got);
         }
         done += got;
         retried_read = false;
