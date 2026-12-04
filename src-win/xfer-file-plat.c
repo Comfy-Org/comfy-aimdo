@@ -31,17 +31,24 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, v
                           ReadFile(handle, (char *)buffer + done, requested, &got, &overlapped);
         DWORD err = ok ? ERROR_SUCCESS : GetLastError();
         const char *operation = write ? "WriteFile" : "ReadFile";
-        bool completed = true;
+        bool can_retry = true;
         if (err == ERROR_IO_PENDING) {
             operation = "GetOverlappedResult";
             ok = GetOverlappedResult(handle, &overlapped, &got, TRUE);
             err = ok ? ERROR_SUCCESS : GetLastError();
-            completed = HasOverlappedIoCompleted(&overlapped);
+            if (!ok && !HasOverlappedIoCompleted(&overlapped)) {
+                /* A failed wait can leave the request and its buffer in use. */
+                can_retry = false;
+                CancelIoEx(handle, &overlapped);
+                while (!HasOverlappedIoCompleted(&overlapped)) {
+                    Sleep(1);
+                }
+            }
         }
         CloseHandle(event);
 
         if (!ok) {
-            if (!write && !retried_read && completed && err == ERROR_NO_SYSTEM_RESOURCES) {
+            if (!write && !retried_read && can_retry && err == ERROR_NO_SYSTEM_RESOURCES) {
                 /* The failed request has completed. Retry at the same offset. */
                 retried_read = true;
                 Sleep(1);
