@@ -48,6 +48,7 @@ struct Event {
     Event **next;
     size_t next_count;
     Event *previous;
+    Event *walk_next; // Scratch link for serial graph walks, not replay topology.
     Event *allocation_previous;
     bool rogue_owned;
     AllocationState *snapshot;
@@ -530,22 +531,32 @@ static bool dry_apply(MallocGraph *g, Event *event) {
 }
 
 static bool materialize(MallocGraph *g, Event *event) {
-    if (event->snapshot) {
-        SmallRange *small_ranges = NULL;
-        if (!copy_small_ranges(&small_ranges, event->small_snapshot)) {
-            g->failed = true;
-            free_small_ranges(small_ranges);
+    Event *pending = NULL;
+    while (!event->snapshot) {
+        event->walk_next = pending;
+        pending = event;
+        event = event->previous;
+    }
+
+    SmallRange *small_ranges = NULL;
+    if (!copy_small_ranges(&small_ranges, event->small_snapshot)) {
+        g->failed = true;
+        free_small_ranges(small_ranges);
+        return false;
+    }
+    free_small_ranges(g->small_ranges);
+    g->allocations = *event->snapshot;
+    g->small_ranges = small_ranges;
+    g->state->allocations = NULL;
+    g->used = allocation_used(g);
+    g->peak_used = MAX(g->peak_used, g->used);
+
+    for (; pending; pending = pending->walk_next) {
+        if (!dry_apply(g, pending)) {
             return false;
         }
-        free_small_ranges(g->small_ranges);
-        g->allocations = *event->snapshot;
-        g->small_ranges = small_ranges;
-        g->state->allocations = NULL;
-        g->used = allocation_used(g);
-        g->peak_used = MAX(g->peak_used, g->used);
-        return true;
     }
-    return materialize(g, event->previous) && dry_apply(g, event);
+    return true;
 }
 
 static void scrub_rogue_candidates(MallocGraph *g, AllocationState *allocations,
@@ -578,13 +589,20 @@ static void scrub_rogue_candidates(MallocGraph *g, AllocationState *allocations,
 }
 
 static void scrub_rogue_snapshots(MallocGraph *g, Event *event) {
-    scrub_rogue_candidates(g, event->snapshot, &event->small_snapshot);
-    for (size_t i = 0; i < event->next_count; i++) {
-        Event *next = event->next[i];
-        if (next->type == EV_CALL) {
-            scrub_rogue_snapshots(g, next->scope);
+    event->walk_next = NULL;
+    while (event) {
+        Event *pending = event->walk_next;
+        scrub_rogue_candidates(g, event->snapshot, &event->small_snapshot);
+        for (size_t i = event->next_count; i > 0; i--) {
+            Event *next = event->next[i - 1];
+            next->walk_next = pending;
+            pending = next;
+            if (next->type == EV_CALL) {
+                next->scope->walk_next = pending;
+                pending = next->scope;
+            }
         }
-        scrub_rogue_snapshots(g, next);
+        event = pending;
     }
 }
 
@@ -1237,21 +1255,32 @@ SHARED_EXPORT uint64_t malloc_graph_stat(void *handle, int which) {
 }
 
 static void free_events(Event **events, size_t count) {
-    for (size_t i = 0; i < count; i++) {
-        Event *event = events[i];
-        free_events(event->next, event->next_count);
+    Event *pending = NULL;
+    while (true) {
+        for (size_t i = 0; i < count; i++) {
+            events[i]->walk_next = pending;
+            pending = events[i];
+        }
+        free(events);
+        if (!pending) {
+            break;
+        }
+
+        Event *event = pending;
+        pending = event->walk_next;
+        events = event->next;
+        count = event->next_count;
         if (event->type == EV_CALL) {
             Event *scope = event->scope;
-            free_events(scope->next, scope->next_count);
+            scope->walk_next = pending;
+            pending = scope;
             free_small_ranges(scope->small_snapshot);
             free(scope->snapshot);
-            free(scope);
             free(event->name);
         }
 
         free(event);
     }
-    free(events);
 }
 
 SHARED_EXPORT void malloc_graph_destroy(void *handle) {
