@@ -4,6 +4,7 @@ import platform
 from pathlib import Path
 import logging
 import importlib.util
+from typing import Optional
 
 lib = None
 devctxs = []
@@ -59,7 +60,7 @@ def detect_vendor():
     return None
 
 
-def init(implementation: str | None = None, simple_vram_headroom: int | None = None, nvml_pressure: bool = False):
+def init(implementation: Optional[str] = None, simple_vram_headroom: Optional[int] = None, nvml_pressure: bool = False):
     global lib, _log_callback
 
     if lib is not None:
