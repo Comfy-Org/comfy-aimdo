@@ -7,6 +7,7 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, v
                                   size_t size, bool write) {
     HANDLE handle = (HANDLE)(uintptr_t)file_handle;
     size_t done = 0;
+    bool retried_read = false;
 
     while (done < size) {
         DWORD got = 0;
@@ -28,31 +29,35 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, v
         }
         BOOL ok = write ? WriteFile(handle, (char *)buffer + done, requested, &got, &overlapped) :
                           ReadFile(handle, (char *)buffer + done, requested, &got, &overlapped);
-        if (!ok) {
-            DWORD err = GetLastError();
-
-            if (err != ERROR_IO_PENDING) {
-                log(AIMDO_LOG_ERROR, "%s: %s failed error=%lu handle=%p offset=%llu size=%lu\n",
-                    __func__, write ? "WriteFile" : "ReadFile", err, (void *)handle, (ull)(offset + done), requested);
-                CloseHandle(event);
-                return false;
-            }
-            if (!GetOverlappedResult(handle, &overlapped, &got, TRUE)) {
-                err = GetLastError();
-
-                log(AIMDO_LOG_ERROR, "%s: GetOverlappedResult failed error=%lu handle=%p offset=%llu size=%lu\n",
-                    __func__, err, (void *)handle, (ull)(offset + done), requested);
-                CloseHandle(event);
-                return false;
-            }
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        const char *operation = write ? "WriteFile" : "ReadFile";
+        bool completed = true;
+        if (err == ERROR_IO_PENDING) {
+            operation = "GetOverlappedResult";
+            ok = GetOverlappedResult(handle, &overlapped, &got, TRUE);
+            err = ok ? ERROR_SUCCESS : GetLastError();
+            completed = HasOverlappedIoCompleted(&overlapped);
         }
         CloseHandle(event);
+
+        if (!ok) {
+            if (!write && !retried_read && completed && err == ERROR_NO_SYSTEM_RESOURCES) {
+                /* The failed request has completed. Retry at the same offset. */
+                retried_read = true;
+                Sleep(1);
+                continue;
+            }
+            log(AIMDO_LOG_ERROR, "%s: %s failed error=%lu handle=%p offset=%llu size=%lu\n",
+                __func__, operation, err, (void *)handle, (ull)(offset + done), requested);
+            return false;
+        }
         if (got == 0) {
             log(AIMDO_LOG_ERROR, "%s: zero-byte transfer handle=%p offset=%llu size=%lu\n",
                 __func__, (void *)handle, (ull)(offset + done), requested);
             return false;
         }
         done += got;
+        retried_read = false;
     }
 
     return true;
