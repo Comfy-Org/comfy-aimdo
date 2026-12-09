@@ -4,29 +4,99 @@
 
 #include "cuda-hooks-shared.h"
 
+/* Detours allocates trampolines in 64 KB regions, and keeps them within this
+ * distance of the target, 2 GB less 512 KB.
+ */
+#define TRAMPOLINE_REGION_SIZE 0x10000
+#define TRAMPOLINE_REACH 0x7ff80000
+
+/* Detours copies the first instructions of a target into its trampoline and
+ * adjusts their rip-relative operands there. Stock Detours silently truncates
+ * the new 32-bit displacement, so a trampoline more than 2 GB from the data
+ * such an operand refers to is corrupt, and the process crashes when the hook
+ * calls it. That data is in the module that contains the code, so accept the
+ * 64 KB region containing address only if all of it is within TRAMPOLINE_REACH
+ * of all of that module's image. This also refuses a region that would have
+ * worked because the copied instructions refer to nothing that far away. If
+ * the module is not known, accept the region as before.
+ */
+static bool region_in_reach(void *code, void *address) {
+    HMODULE module;
+    ULONG module_size;
+    ULONG_PTR region = (ULONG_PTR)address & ~(ULONG_PTR)(TRAMPOLINE_REGION_SIZE - 1);
+    ULONG_PTR lo, hi;
+
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)code, &module) ||
+        !(module_size = DetourGetModuleSize(module))) {
+        return true;
+    }
+    lo = (ULONG_PTR)module < region ? (ULONG_PTR)module : region;
+    hi = (ULONG_PTR)module + module_size > region + TRAMPOLINE_REGION_SIZE ?
+         (ULONG_PTR)module + module_size : region + TRAMPOLINE_REGION_SIZE;
+    return hi - lo <= TRAMPOLINE_REACH;
+}
+
 static inline bool install_hook_entries(HookEntry *hooks, size_t num_hooks) {
-    DetourTransactionBegin();
-    DetourUpdateThread(GetCurrentThread());
     int status;
 
+    status = (int)DetourTransactionBegin();
+    if (status != 0) {
+        log(AIMDO_LOG_ERROR, "%s: DetourTransactionBegin failed: %d\n", __func__, status);
+        goto fail_abort;
+    }
+
+    status = (int)DetourUpdateThread(GetCurrentThread());
+    if (status != 0) {
+        log(AIMDO_LOG_ERROR, "%s: DetourUpdateThread failed: %d\n", __func__, status);
+        goto fail_abort;
+    }
+
     for (size_t i = 0; i < num_hooks; i++) {
+        PDETOUR_TRAMPOLINE trampoline;
+        PVOID code;
+
         *hooks[i].true_ptr = *hooks[i].target_ptr;
         if (!*hooks[i].true_ptr ||
-            DetourAttach(hooks[i].true_ptr, hooks[i].hook_ptr) != 0) {
+            DetourAttachEx(hooks[i].true_ptr, hooks[i].hook_ptr, &trampoline, &code, NULL) != 0) {
             log(AIMDO_LOG_ERROR, "%s: Hook %s failed %p\n", __func__, hooks[i].name, *hooks[i].true_ptr);
-            DetourTransactionAbort();
-            return false;
+            goto fail_abort;
+        }
+        /* code is where Detours patches, after any jumps from the target.
+         * A refusal is final for the process. Aborting frees the trampoline
+         * but not its 64 KB region: Detours frees regions only when it commits
+         * a detach, and it offers the same region first to the next attach in
+         * reach of it, so a later attempt gets the same trampoline and is
+         * refused again. The region stays allocated.
+         */
+        if (trampoline && code && !region_in_reach(code, trampoline)) {
+            log(AIMDO_LOG_ERROR, "%s: Hook %s trampoline %p is out of reach of the module of %p\n",
+                __func__, hooks[i].name, trampoline, code);
+            goto fail_abort;
         }
     }
 
+    /* On failure, Detours aborts the transaction itself. */
     status = (int)DetourTransactionCommit();
     if (status != 0) {
         log(AIMDO_LOG_ERROR, "%s: DetourTransactionCommit failed: %d\n", __func__, status);
-        return false;
+        goto fail;
     }
 
     log(DEBUG, "%s: hooks successfully installed\n", __func__);
     return true;
+
+fail_abort:
+    /* DetourTransactionBegin() can fail after taking the transaction, so this
+     * releases it too. It is a no-op if another thread owns the transaction. */
+    DetourTransactionAbort();
+fail:
+    /* Nothing is hooked. Clear the true pointers so teardown skips them. */
+    for (size_t i = 0; i < num_hooks; i++) {
+        *hooks[i].true_ptr = NULL;
+    }
+    return false;
 }
 
 bool aimdo_setup_hooks() {
