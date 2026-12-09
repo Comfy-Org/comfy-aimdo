@@ -4,6 +4,40 @@
 
 #include "cuda-hooks-shared.h"
 
+/* Detours allocates trampolines in 64 KB regions, and keeps them within this
+ * distance of the target, 2 GB less 512 KB.
+ */
+#define TRAMPOLINE_REGION_SIZE 0x10000
+#define TRAMPOLINE_REACH 0x7ff80000
+
+/* Detours copies the first instructions of a target into its trampoline and
+ * adjusts their rip-relative operands there. Stock Detours silently truncates
+ * the new 32-bit displacement, so a trampoline more than 2 GB from the data
+ * such an operand refers to is corrupt, and the process crashes when the hook
+ * calls it. That data is in the module that contains the code, so accept the
+ * 64 KB region containing address only if all of it is within TRAMPOLINE_REACH
+ * of all of that module's image. This also refuses a region that would have
+ * worked because the copied instructions refer to nothing that far away. If
+ * the module is not known, accept the region as before.
+ */
+static bool region_in_reach(void *code, void *address) {
+    HMODULE module;
+    ULONG module_size;
+    ULONG_PTR region = (ULONG_PTR)address & ~(ULONG_PTR)(TRAMPOLINE_REGION_SIZE - 1);
+    ULONG_PTR lo, hi;
+
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)code, &module) ||
+        !(module_size = DetourGetModuleSize(module))) {
+        return true;
+    }
+    lo = (ULONG_PTR)module < region ? (ULONG_PTR)module : region;
+    hi = (ULONG_PTR)module + module_size > region + TRAMPOLINE_REGION_SIZE ?
+         (ULONG_PTR)module + module_size : region + TRAMPOLINE_REGION_SIZE;
+    return hi - lo <= TRAMPOLINE_REACH;
+}
+
 static inline bool install_hook_entries(HookEntry *hooks, size_t num_hooks) {
     int status;
 
@@ -20,10 +54,25 @@ static inline bool install_hook_entries(HookEntry *hooks, size_t num_hooks) {
     }
 
     for (size_t i = 0; i < num_hooks; i++) {
+        PDETOUR_TRAMPOLINE trampoline;
+        PVOID code;
+
         *hooks[i].true_ptr = *hooks[i].target_ptr;
         if (!*hooks[i].true_ptr ||
-            DetourAttach(hooks[i].true_ptr, hooks[i].hook_ptr) != 0) {
+            DetourAttachEx(hooks[i].true_ptr, hooks[i].hook_ptr, &trampoline, &code, NULL) != 0) {
             log(AIMDO_LOG_ERROR, "%s: Hook %s failed %p\n", __func__, hooks[i].name, *hooks[i].true_ptr);
+            goto fail_abort;
+        }
+        /* code is where Detours patches, after any jumps from the target.
+         * A refusal is final for the process. Aborting frees the trampoline
+         * but not its 64 KB region: Detours frees regions only when it commits
+         * a detach, and it offers the same region first to the next attach in
+         * reach of it, so a later attempt gets the same trampoline and is
+         * refused again. The region stays allocated.
+         */
+        if (trampoline && code && !region_in_reach(code, trampoline)) {
+            log(AIMDO_LOG_ERROR, "%s: Hook %s trampoline %p is out of reach of the module of %p\n",
+                __func__, hooks[i].name, trampoline, code);
             goto fail_abort;
         }
     }
