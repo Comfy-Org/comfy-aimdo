@@ -118,6 +118,12 @@ def init(implementation: str | None = None, simple_vram_headroom: int | None = N
     lib.set_nvml_pressure.argtypes = [ctypes.c_bool]
     lib.set_nvml_pressure.restype = None
 
+    lib.plat_init.argtypes = []
+    lib.plat_init.restype = ctypes.c_bool
+
+    lib.plat_cleanup.argtypes = []
+    lib.plat_cleanup.restype = None
+
     lib.init.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
     lib.init.restype = ctypes.c_bool
 
@@ -151,6 +157,14 @@ def init(implementation: str | None = None, simple_vram_headroom: int | None = N
     if simple_vram_headroom is not None:
         lib.set_simple_vram_headroom(int(simple_vram_headroom))
     lib.set_nvml_pressure(bool(nvml_pressure))
+
+    # Windows CUDA only. Map the CUDA driver and reserve room for its hooks
+    # while the address space is still sparse, before torch is imported.
+    # Does not initialise CUDA.
+    if hasattr(lib, "prepare_cuda_driver"):
+        lib.prepare_cuda_driver.argtypes = []
+        lib.prepare_cuda_driver.restype = None
+        lib.prepare_cuda_driver()
 
     return True
 
