@@ -118,6 +118,12 @@ def init(implementation: str | None = None, simple_vram_headroom: int | None = N
     lib.set_nvml_pressure.argtypes = [ctypes.c_bool]
     lib.set_nvml_pressure.restype = None
 
+    lib.plat_init.argtypes = []
+    lib.plat_init.restype = ctypes.c_bool
+
+    lib.plat_cleanup.argtypes = []
+    lib.plat_cleanup.restype = None
+
     lib.init.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
     lib.init.restype = ctypes.c_bool
 
