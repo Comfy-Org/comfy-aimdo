@@ -38,6 +38,43 @@ static bool region_in_reach(void *code, void *address) {
     return hi - lo <= TRAMPOLINE_REACH;
 }
 
+static void *reserved_trampoline_region;
+
+/* Insurance against the address space near the driver filling up before
+ * plat_init(): reserve a free 64 KB block within the jump bounds of target at
+ * init(), and release it right before DetourAttach() needs room. The block is
+ * found by DetourAllocateRegionWithinJumpBounds(), which searches the way
+ * DetourAttach() does for a new region, starting just below target - 1 GB.
+ * DetourAttach() first reuses a region it already has, and rounds the target
+ * down to 64 KB, which moves the start or end of some later steps of its
+ * search by one block. In a sparse address space the block comes from the
+ * first step, which is the same in both, so the trampolines land in it unless
+ * Detours already has a region in reach or a block that step reaches first
+ * has become free since. Otherwise they need not land in it. The block is
+ * kept only if region_in_reach() accepts it, which also puts it within 2 GB of
+ * the other targets in the same module. It is kept reserved but not committed:
+ * Detours only takes MEM_FREE blocks, so it does not use the block until it is
+ * released. This runs before plat_init(), so it logs nothing.
+ */
+void aimdo_reserve_hook_trampolines(void *target) {
+    void *region;
+    DWORD size;
+
+    if (reserved_trampoline_region) {
+        return;
+    }
+
+    target = DetourCodeFromPointer(target, NULL);
+    if (!(region = DetourAllocateRegionWithinJumpBounds(target, &size))) {
+        return;
+    }
+    if (!region_in_reach(target, region) || !VirtualFree(region, size, MEM_DECOMMIT)) {
+        VirtualFree(region, 0, MEM_RELEASE);
+        return;
+    }
+    reserved_trampoline_region = region;
+}
+
 static inline bool install_hook_entries(HookEntry *hooks, size_t num_hooks) {
     int status;
 
@@ -103,6 +140,12 @@ bool aimdo_setup_hooks() {
     if (!hooks[0].target_ptr || !*hooks[0].target_ptr) {
         log(AIMDO_LOG_ERROR, "%s: CUDA hook targets are not resolved\n", __func__);
         return false;
+    }
+
+    if (reserved_trampoline_region) {
+        log(DEBUG, "%s: releasing %p reserved for the trampolines\n", __func__, reserved_trampoline_region);
+        VirtualFree(reserved_trampoline_region, 0, MEM_RELEASE);
+        reserved_trampoline_region = NULL;
     }
 
     log(INFO, "%s: installing %zu hooks\n", __func__, sizeof(hooks) / sizeof(HookEntry));

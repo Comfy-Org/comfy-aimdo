@@ -48,6 +48,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method);
 /* cuda-detour.c */
 bool aimdo_setup_hooks();
 void aimdo_teardown_hooks();
+void aimdo_reserve_hook_trampolines(void *target);
 
 #else
 

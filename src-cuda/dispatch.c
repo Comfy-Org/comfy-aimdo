@@ -203,23 +203,27 @@ bool aimdo_nvml_memory_info(void *handle, size_t *free_bytes, size_t *total_byte
  * after torch and everything else has been loaded. cuGetProcAddress() works
  * before cuInit() and does not initialise CUDA, so CUDA_VISIBLE_DEVICES set
  * after this is still honoured. nvcuda.dll is loaded once and never released,
- * so the driver stays at this address. Without an NVIDIA driver this does
- * nothing. It logs nothing: native logging starts at plat_init(), and if this
- * fails, the hooks are attempted as before.
+ * so the driver stays at this address. Then reserve a block for the
+ * trampolines near cuMemAlloc, in case the room near the driver fills up
+ * anyway. Without an NVIDIA driver this does nothing. It logs nothing: native
+ * logging starts at plat_init(), and if this fails, the hooks are attempted as
+ * before.
  */
 SHARED_EXPORT
 void prepare_cuda_driver(void) {
     static HMODULE module;
     PFN_cuGetProcAddress get_proc_address;
-    void *target;
+    void *target = NULL;
 
     if (!module && !(module = LoadLibraryExW(L"nvcuda.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32))) {
         return;
     }
-    if ((get_proc_address = (PFN_cuGetProcAddress)GetProcAddress(module, "cuGetProcAddress"))) {
+    if (!(get_proc_address = (PFN_cuGetProcAddress)GetProcAddress(module, "cuGetProcAddress")) ||
         get_proc_address("cuMemAlloc", &target, AIMDO_CUDA_ABI_VERSION,
-                         CU_GET_PROC_ADDRESS_LEGACY_STREAM, NULL);
+                         CU_GET_PROC_ADDRESS_LEGACY_STREAM, NULL) != CUDA_SUCCESS || !target) {
+        return;
     }
+    aimdo_reserve_hook_trampolines(target);
 }
 #endif
 
