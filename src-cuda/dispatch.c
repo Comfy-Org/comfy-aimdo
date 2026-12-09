@@ -194,6 +194,33 @@ bool aimdo_nvml_memory_info(void *handle, size_t *free_bytes, size_t *total_byte
     *total_bytes = (size_t)memory.total;
     return true;
 }
+
+/* Called from control.init(), before torch is imported. Load the CUDA driver
+ * from System32 and resolve cuMemAlloc, the first hook target, with
+ * cuGetProcAddress(), which makes nvcuda.dll map nvcuda64.dll, where the hook
+ * targets live. Mapping it while the address space is still sparse makes it
+ * likelier that there is room near it for the hook trampolines at plat_init(),
+ * after torch and everything else has been loaded. cuGetProcAddress() works
+ * before cuInit() and does not initialise CUDA, so CUDA_VISIBLE_DEVICES set
+ * after this is still honoured. nvcuda.dll is loaded once and never released,
+ * so the driver stays at this address. Without an NVIDIA driver this does
+ * nothing. It logs nothing: native logging starts at plat_init(), and if this
+ * fails, the hooks are attempted as before.
+ */
+SHARED_EXPORT
+void prepare_cuda_driver(void) {
+    static HMODULE module;
+    PFN_cuGetProcAddress get_proc_address;
+    void *target;
+
+    if (!module && !(module = LoadLibraryExW(L"nvcuda.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32))) {
+        return;
+    }
+    if ((get_proc_address = (PFN_cuGetProcAddress)GetProcAddress(module, "cuGetProcAddress"))) {
+        get_proc_address("cuMemAlloc", &target, AIMDO_CUDA_ABI_VERSION,
+                         CU_GET_PROC_ADDRESS_LEGACY_STREAM, NULL);
+    }
+}
 #endif
 
 bool aimdo_cuda_runtime_init(void) {

@@ -158,6 +158,14 @@ def init(implementation: str | None = None, simple_vram_headroom: int | None = N
         lib.set_simple_vram_headroom(int(simple_vram_headroom))
     lib.set_nvml_pressure(bool(nvml_pressure))
 
+    # Windows CUDA only. Map the CUDA driver while the address space is still
+    # sparse, before torch is imported, so there is room near it for the
+    # hooks. Does not initialise CUDA.
+    if hasattr(lib, "prepare_cuda_driver"):
+        lib.prepare_cuda_driver.argtypes = []
+        lib.prepare_cuda_driver.restype = None
+        lib.prepare_cuda_driver()
+
     return True
 
 def init_devices(device_ids):
