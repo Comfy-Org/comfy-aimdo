@@ -11,6 +11,7 @@ typedef CUresult (CUDAAPI *PFN_cuGetProcAddress)(const char *symbol, void **pfn,
 typedef CUresult (CUDAAPI *PFN_cuGetErrorString)(CUresult error, const char **pStr);
 typedef CUresult (CUDAAPI *PFN_cuCtxGetDevice)(CUdevice *device);
 typedef CUresult (CUDAAPI *PFN_cuCtxSynchronize)(void);
+typedef CUresult (CUDAAPI *PFN_cuStreamSynchronize)(CUstream hStream);
 typedef CUresult (CUDAAPI *PFN_cuDeviceGet)(CUdevice *device, int ordinal);
 typedef CUresult (CUDAAPI *PFN_cuDeviceGetAttribute)(int *pi, CUdevice_attribute attrib,
                                                      CUdevice dev);
@@ -89,6 +90,7 @@ typedef struct AimdoCudaDispatch {
     PFN_cuEventRecord p_cuEventRecord;
     PFN_cuEventSynchronize p_cuEventSynchronize;
     PFN_cuDeviceGetLuid p_cuDeviceGetLuid;
+    PFN_cuStreamSynchronize p_cuStreamSynchronize;
 } AimdoCudaDispatch;
 
 extern AimdoCudaDispatch g_cuda;
