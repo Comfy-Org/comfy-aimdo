@@ -73,6 +73,7 @@ void *aimdo_find_loaded_module(const char *const *libraries, size_t library_coun
 #define cuGetErrorString            g_cuda.p_cuGetErrorString
 #define cuCtxGetDevice              g_cuda.p_cuCtxGetDevice
 #define cuCtxSynchronize            g_cuda.p_cuCtxSynchronize
+#define cuStreamSynchronize         g_cuda.p_cuStreamSynchronize
 #define cuDeviceGet                 g_cuda.p_cuDeviceGet
 #define cuDeviceGetAttribute        g_cuda.p_cuDeviceGetAttribute
 #define cuDeviceTotalMem            g_cuda.p_cuDeviceTotalMem
