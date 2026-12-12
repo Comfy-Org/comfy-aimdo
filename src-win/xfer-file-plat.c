@@ -3,29 +3,71 @@
 
 #include <windows.h>
 
+static __declspec(thread) HANDLE tls_io_event = NULL;
+
+static HANDLE xfer_file_get_event(void) {
+    if (!tls_io_event) {
+        tls_io_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    }
+    return tls_io_event;
+}
+
+void xfer_file_thread_cleanup(void) {
+    if (tls_io_event) {
+        CloseHandle(tls_io_event);
+        tls_io_event = NULL;
+    }
+}
+
+/* Windows serializes concurrent ReadFile/WriteFile calls on a single synchronous
+ * HANDLE (such as msvcrt.get_osfhandle from Python open()) inside the kernel's
+ * file-object lock. Reopening gives each worker an independent file object while
+ * keeping ownership bounded to the duration of a single transfer call.
+ */
+XferFileHandle xfer_file_dup_handle(XferFileHandle file_handle, bool write) {
+    HANDLE orig = (HANDLE)(uintptr_t)file_handle;
+    DWORD access = write ? GENERIC_WRITE : GENERIC_READ;
+    HANDLE reopened = ReOpenFile(orig, access,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    if (reopened == INVALID_HANDLE_VALUE) {
+        reopened = ReOpenFile(orig, access, FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+    }
+    if (reopened == INVALID_HANDLE_VALUE && !write) {
+        reopened = ReOpenFile(orig, access, FILE_SHARE_READ, 0);
+    }
+    return reopened != INVALID_HANDLE_VALUE ? (XferFileHandle)(uintptr_t)reopened : file_handle;
+}
+
+void xfer_file_close_dup_handle(XferFileHandle orig, XferFileHandle dup) {
+    if (dup && dup != orig) {
+        CloseHandle((HANDLE)(uintptr_t)dup);
+    }
+}
+
 static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, void *buffer,
                                   size_t size, bool write) {
     HANDLE handle = (HANDLE)(uintptr_t)file_handle;
+    HANDLE event = xfer_file_get_event();
     size_t done = 0;
+
+    if (!event) {
+        DWORD err = GetLastError();
+
+        log(AIMDO_LOG_ERROR, "%s: CreateEventW failed error=%lu offset=%llu size=%zu\n",
+            __func__, err, (ull)offset, size);
+        return false;
+    }
 
     while (done < size) {
         DWORD got = 0;
         DWORD requested = (DWORD)MIN((uint64_t)0x7ffff000,
                                      (uint64_t)(size - done));
-        HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
         OVERLAPPED overlapped = {
             .Offset = (DWORD)((offset + done) & 0xffffffffu),
             .OffsetHigh = (DWORD)((offset + done) >> 32),
             .hEvent = event,
         };
 
-        if (!event) {
-            DWORD err = GetLastError();
-
-            log(AIMDO_LOG_ERROR, "%s: CreateEventW failed error=%lu offset=%llu size=%lu\n",
-                __func__, err, (ull)(offset + done), requested);
-            return false;
-        }
         BOOL ok = write ? WriteFile(handle, (char *)buffer + done, requested, &got, &overlapped) :
                           ReadFile(handle, (char *)buffer + done, requested, &got, &overlapped);
         if (!ok) {
@@ -34,7 +76,6 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, v
             if (err != ERROR_IO_PENDING) {
                 log(AIMDO_LOG_ERROR, "%s: %s failed error=%lu handle=%p offset=%llu size=%lu\n",
                     __func__, write ? "WriteFile" : "ReadFile", err, (void *)handle, (ull)(offset + done), requested);
-                CloseHandle(event);
                 return false;
             }
             if (!GetOverlappedResult(handle, &overlapped, &got, TRUE)) {
@@ -42,11 +83,9 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, v
 
                 log(AIMDO_LOG_ERROR, "%s: GetOverlappedResult failed error=%lu handle=%p offset=%llu size=%lu\n",
                     __func__, err, (void *)handle, (ull)(offset + done), requested);
-                CloseHandle(event);
                 return false;
             }
         }
-        CloseHandle(event);
         if (got == 0) {
             log(AIMDO_LOG_ERROR, "%s: zero-byte transfer handle=%p offset=%llu size=%lu\n",
                 __func__, (void *)handle, (ull)(offset + done), requested);

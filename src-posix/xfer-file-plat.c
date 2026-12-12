@@ -46,3 +46,15 @@ bool xfer_file_read_at(XferFileHandle file_handle, uint64_t offset, void *destin
 bool xfer_file_write_at(XferFileHandle file_handle, uint64_t offset, void *source, size_t size) {
     return xfer_file_transfer_at(file_handle, offset, source, size, false, true);
 }
+
+XferFileHandle xfer_file_dup_handle(XferFileHandle file_handle, bool write) {
+    (void)write;
+    return file_handle;
+}
+
+void xfer_file_close_dup_handle(XferFileHandle orig, XferFileHandle dup) {
+    (void)orig;
+    (void)dup;
+}
+
+void xfer_file_thread_cleanup(void) {}
