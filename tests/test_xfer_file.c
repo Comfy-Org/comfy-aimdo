@@ -39,8 +39,20 @@ static uintptr_t g_mock_htod_srcs[256];
 static size_t g_mock_htod_src_count = 0;
 
 bool set_devctx_for_device(int device) {
-    return device == 0;
+    if (device != 0) {
+        return false;
+    }
+    set_devctx(&g_mock_devctx);
+    return true;
 }
+
+void hostbuf_file_reader_reclaim_all_devctxs(void) {
+    set_devctx(&g_mock_devctx);
+    hostbuf_file_reader_cleanup();
+}
+
+bool hostbuf_file_reader_init(void);
+void hostbuf_file_reader_destroy(void);
 
 static CUresult CUDAAPI mock_cuGetErrorString(CUresult error, const char **pStr) {
     (void)error;
@@ -115,9 +127,14 @@ static CUresult CUDAAPI mock_cuCtxSynchronize(void) {
 }
 
 static void init_mock_cuda(void) {
+    if (g_mock_devctx._hostbuf_file_reader_lock) {
+        set_devctx(&g_mock_devctx);
+        hostbuf_file_reader_destroy();
+    }
     memset(&g_cuda, 0, sizeof(g_cuda));
     memset(&g_mock_devctx, 0, sizeof(g_mock_devctx));
-    g_mock_devctx._hostbuf_file_reader_active = -1;
+    set_devctx(&g_mock_devctx);
+    assert(hostbuf_file_reader_init());
     g_cuda.p_cuGetErrorString = mock_cuGetErrorString;
     g_cuda.p_cuMemAllocHost = mock_cuMemAllocHost;
     g_cuda.p_cuMemFreeHost = mock_cuMemFreeHost;

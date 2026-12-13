@@ -57,7 +57,19 @@ static bool nvml_pressure;
 static AimdoContext *g_all_devctxs;
 static size_t g_all_devctx_count;
 
+bool hostbuf_file_reader_init(void);
 void hostbuf_file_reader_cleanup(void);
+void hostbuf_file_reader_destroy(void);
+
+void hostbuf_file_reader_reclaim_all_devctxs(void) {
+    AimdoContext *prev = g_devctx;
+
+    for (size_t i = 0; i < g_all_devctx_count; i++) {
+        set_devctx(&g_all_devctxs[i]);
+        hostbuf_file_reader_cleanup();
+    }
+    set_devctx(prev);
+}
 
 SHARED_EXPORT
 void set_simple_vram_headroom(int64_t bytes) {
@@ -212,7 +224,7 @@ SHARED_EXPORT
 void cleanup(void) {
     for (size_t i = 0; i < g_all_devctx_count; i++) {
         set_devctx(&g_all_devctxs[i]);
-        hostbuf_file_reader_cleanup();
+        hostbuf_file_reader_destroy();
         aimdo_wddm_cleanup();
         va_pool_cleanup();
         allocations_cleanup();
@@ -249,6 +261,7 @@ bool init(const int *cuda_device_ids, const uint64_t *extra_vram_headrooms, size
 
         if (!allocations_init() ||
             !va_pool_init() ||
+            !hostbuf_file_reader_init() ||
             !CHECK_CU(cuDeviceGet(&dev, cuda_device_ids[i])) ||
             !CHECK_CU(cuDeviceTotalMem(&vram_capacity, dev))) {
             goto fail;

@@ -23,3 +23,6 @@ bool hostbuf_file_writer_write(int device, uint64_t file_handle, uint64_t file_o
 
 SHARED_EXPORT
 void hostbuf_file_reader_cleanup(void);
+
+SHARED_EXPORT
+bool hostbuf_file_reader_reclaim(int device);

@@ -6,13 +6,23 @@ from . import control
 
 lib = None
 _lib_configured = None
+_has_read_batch = False
+_has_cold_policy = False
+_has_reclaim = False
 
 if os.name == "nt":
     import msvcrt
 
 
+def _get_optional_symbol(cur_lib, name):
+    try:
+        return getattr(cur_lib, name)
+    except AttributeError:
+        return None
+
+
 def _configure_lib(cur_lib):
-    global lib, _lib_configured
+    global lib, _lib_configured, _has_read_batch, _has_cold_policy, _has_reclaim
     if cur_lib is None or _lib_configured is cur_lib:
         return cur_lib
     cur_lib.hostbuf_allocate.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_bool]
@@ -50,20 +60,26 @@ def _configure_lib(cur_lib):
     ]
     cur_lib.hostbuf_file_reader_read.restype = ctypes.c_bool
 
-    cur_lib.hostbuf_file_reader_read_batch.argtypes = [
-        ctypes.c_int,                    # device
-        ctypes.c_uint64,                 # handle / fd
-        ctypes.POINTER(ctypes.c_uint64), # file_offsets
-        ctypes.POINTER(ctypes.c_uint64), # sizes
-        ctypes.POINTER(ctypes.c_uint64), # device_ptrs
-        ctypes.c_size_t,                 # count
-        ctypes.c_void_p,                 # cuda stream
-        ctypes.c_bool,                   # mark_cold
-    ]
-    cur_lib.hostbuf_file_reader_read_batch.restype = ctypes.c_bool
+    read_batch_sym = _get_optional_symbol(cur_lib, "hostbuf_file_reader_read_batch")
+    _has_read_batch = read_batch_sym is not None
+    if read_batch_sym is not None:
+        read_batch_sym.argtypes = [
+            ctypes.c_int,                    # device
+            ctypes.c_uint64,                 # handle / fd
+            ctypes.POINTER(ctypes.c_uint64), # file_offsets
+            ctypes.POINTER(ctypes.c_uint64), # sizes
+            ctypes.POINTER(ctypes.c_uint64), # device_ptrs
+            ctypes.c_size_t,                 # count
+            ctypes.c_void_p,                 # cuda stream
+            ctypes.c_bool,                   # mark_cold
+        ]
+        read_batch_sym.restype = ctypes.c_bool
 
-    cur_lib.xfer_file_set_cold_policy.argtypes = [ctypes.c_int, ctypes.c_uint64]
-    cur_lib.xfer_file_set_cold_policy.restype = None
+    cold_policy_sym = _get_optional_symbol(cur_lib, "xfer_file_set_cold_policy")
+    _has_cold_policy = cold_policy_sym is not None
+    if cold_policy_sym is not None:
+        cold_policy_sym.argtypes = [ctypes.c_int, ctypes.c_uint64]
+        cold_policy_sym.restype = None
 
     cur_lib.hostbuf_file_writer_write.argtypes = [ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64,
                                                   ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64]
@@ -72,7 +88,15 @@ def _configure_lib(cur_lib):
     cur_lib.xfer_file_write.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
     cur_lib.xfer_file_write.restype = ctypes.c_bool
 
-    cur_lib.hostbuf_file_reader_cleanup.argtypes = []
+    cleanup_sym = _get_optional_symbol(cur_lib, "hostbuf_file_reader_cleanup")
+    if cleanup_sym is not None:
+        cleanup_sym.argtypes = []
+
+    reclaim_sym = _get_optional_symbol(cur_lib, "hostbuf_file_reader_reclaim")
+    _has_reclaim = reclaim_sym is not None
+    if reclaim_sym is not None:
+        reclaim_sym.argtypes = [ctypes.c_int]
+        reclaim_sym.restype = ctypes.c_bool
 
     cur_lib.hostbuf_register.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64]
     cur_lib.hostbuf_register.restype = ctypes.c_bool
@@ -93,6 +117,33 @@ def _get_lib():
     if cur_lib is None:
         raise RuntimeError("aimdo library is not loaded")
     return _configure_lib(cur_lib)
+
+
+def has_read_batch():
+    """Return True if the loaded aimdo library exports hostbuf_file_reader_read_batch."""
+    cur_lib = lib if lib is not None else control.lib
+    if cur_lib is None:
+        return False
+    _configure_lib(cur_lib)
+    return _has_read_batch
+
+
+def has_cold_policy():
+    """Return True if the loaded aimdo library exports xfer_file_set_cold_policy."""
+    cur_lib = lib if lib is not None else control.lib
+    if cur_lib is None:
+        return False
+    _configure_lib(cur_lib)
+    return _has_cold_policy
+
+
+def has_reclaim():
+    """Return True if the loaded aimdo library exports hostbuf_file_reader_reclaim."""
+    cur_lib = lib if lib is not None else control.lib
+    if cur_lib is None:
+        return False
+    _configure_lib(cur_lib)
+    return _has_reclaim
 
 
 if control.lib is not None:
@@ -138,7 +189,9 @@ def read_file_batch_to_device(file_obj, file_offsets, sizes, device_ptrs, stream
 
     Arguments are validated before starting transfers; HtoD copies are enqueued
     on ``stream`` and callers must synchronize ``stream`` before consuming the
-    destination buffers on another stream or host.
+    destination buffers on another stream or host. Falls back cleanly to
+    ``hostbuf_file_reader_read`` when running against an older binary that
+    does not export ``hostbuf_file_reader_read_batch``.
     """
     cur_lib = _get_lib()
     count = len(file_offsets)
@@ -149,14 +202,28 @@ def read_file_batch_to_device(file_obj, file_offsets, sizes, device_ptrs, stream
     offsets = [_validate_u64(x, "file_offsets element") for x in file_offsets]
     size_vals = [_validate_u64(x, "sizes element") for x in sizes]
     dptrs = [_validate_u64(x, "device_ptrs element") for x in device_ptrs]
-    arr_t = ctypes.c_uint64 * count
-    c_offsets = arr_t(*offsets)
-    c_sizes = arr_t(*size_vals)
-    c_dptrs = arr_t(*dptrs)
-    if not cur_lib.hostbuf_file_reader_read_batch(int(device), _file_handle(file_obj),
-                                                  c_offsets, c_sizes, c_dptrs, count,
-                                                  int(stream) or None, bool(mark_cold)):
-        raise RuntimeError("hostbuf_file_reader_read_batch failed")
+    handle = _file_handle(file_obj)
+    dev = int(device)
+    stream_arg = int(stream) or None
+    cold = bool(mark_cold)
+    if _has_read_batch:
+        arr_t = ctypes.c_uint64 * count
+        c_offsets = arr_t(*offsets)
+        c_sizes = arr_t(*size_vals)
+        c_dptrs = arr_t(*dptrs)
+        if not cur_lib.hostbuf_file_reader_read_batch(dev, handle,
+                                                      c_offsets, c_sizes, c_dptrs, count,
+                                                      stream_arg, cold):
+            raise RuntimeError("hostbuf_file_reader_read_batch failed")
+        return
+
+    # Single-read fallback for older binaries without hostbuf_file_reader_read_batch
+    for off_i, sz_i, dptr_i in zip(offsets, size_vals, dptrs):
+        if sz_i == 0:
+            continue
+        if not cur_lib.hostbuf_file_reader_read(dev, handle, off_i, sz_i,
+                                                stream_arg, dptr_i, cold):
+            raise RuntimeError("hostbuf_file_reader_read fallback failed")
 
 
 def set_cold_policy(force_cold=False, avail_mib=0):
@@ -168,6 +235,10 @@ def set_cold_policy(force_cold=False, avail_mib=0):
             (0 disables RAM-gated bypass; when both are unset, default buffered I/O
             semantics are preserved).
 
+    Returns:
+        True if the native binary supports cold policy configuration, False on
+        older binaries without ``xfer_file_set_cold_policy``.
+
     Note:
         O_DIRECT / FILE_FLAG_NO_BUFFERING bypass applies only to 4 KiB-aligned
         offsets, sizes, and staging buffers; unaligned spans and unsupported files
@@ -175,7 +246,10 @@ def set_cold_policy(force_cold=False, avail_mib=0):
     """
     cur_lib = _get_lib()
     avail_mib_int = _validate_u64(avail_mib, "avail_mib")
+    if not _has_cold_policy:
+        return False
     cur_lib.xfer_file_set_cold_policy(1 if force_cold else 0, avail_mib_int)
+    return True
 
 
 def write_device_to_file(file_obj, file_offset, size, stream, device_ptr, device):
@@ -194,7 +268,25 @@ def write_host_to_file(file_obj, file_offset, size, host_ptr):
 
 def cleanup_file_reader():
     cur_lib = _get_lib()
-    cur_lib.hostbuf_file_reader_cleanup()
+    cleanup_sym = _get_optional_symbol(cur_lib, "hostbuf_file_reader_cleanup")
+    if cleanup_sym is not None:
+        cleanup_sym()
+
+
+def reclaim_file_reader(device=-1):
+    """Synchronize and release idle pinned staging buffers (up to 192 MiB/device).
+
+    Pass ``device >= 0`` to reclaim a specific CUDA device or ``device = -1`` to
+    reclaim across all initialized devices. Returns True when reclaimed.
+    """
+    cur_lib = _get_lib()
+    if _has_reclaim:
+        return bool(cur_lib.hostbuf_file_reader_reclaim(int(device)))
+    cleanup_sym = _get_optional_symbol(cur_lib, "hostbuf_file_reader_cleanup")
+    if cleanup_sym is not None:
+        cleanup_sym()
+        return True
+    return False
 
 
 class HostBuffer:
