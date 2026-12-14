@@ -44,6 +44,7 @@ typedef struct AimdoContext {
     bool _vbars_dirty;
     bool _allocations_dirty;
     bool _integrated_device;
+    bool _deficit_sync_valid;
     VramBuffer *_vmm_table[VMM_HASH_SIZE];
     SizeEntry *_size_table[SIZE_HASH_SIZE];
     void *_size_table_lock;
@@ -81,6 +82,7 @@ bool set_devctx_for_current_cuda_device(void);
 #define total_vram_usage            (g_devctx->_total_vram_usage)
 #define total_vram_last_check       (g_devctx->_total_vram_last_check)
 #define deficit_sync                (g_devctx->_deficit_sync)
+#define deficit_sync_valid          (g_devctx->_deficit_sync_valid)
 #define highest_priority_p          (*(ModelVBAR **)&g_devctx->_highest_priority)
 #define lowest_priority_p           (*(ModelVBAR **)&g_devctx->_lowest_priority)
 #define vbars_dirty                 (g_devctx->_vbars_dirty)

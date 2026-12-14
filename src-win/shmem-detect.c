@@ -157,7 +157,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
 
     uint64_t now = GET_TICK();
 
-    if (now - wddm_timestamp_last_check < 2000) {
+    if (deficit_sync_valid && now - wddm_timestamp_last_check < 2000) {
         return true;
     }
     wddm_timestamp_last_check = now;
@@ -200,6 +200,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
     }
 
     deficit_sync = (ssize_t)(total_vram_usage + WDDM_BUDGET_HEADROOM) - (ssize_t)effective_budget;
+    deficit_sync_valid = true;
 
 #if defined(AIMDO_CUDA)
     used_nvml = nvml_device && aimdo_nvml_memory_info(nvml_device, &free_vram, &total_vram);

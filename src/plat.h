@@ -148,19 +148,26 @@ void aimdo_log(int level, const char *file, int line, const char *format, ...);
 extern int64_t simple_vram_headroom;
 
 static inline ssize_t budget_deficit(size_t size) {
-    ssize_t deficit_simple, deficit_delta;
-    ssize_t deficit;
+    ssize_t deficit_simple, deficit;
     const char *prevailing_deficit_method = "unknown";
+    bool use_simple = true;
 
     poll_budget_deficit(&prevailing_deficit_method);
     deficit_simple = (ssize_t)(total_vram_usage + size) + (ssize_t)simple_vram_headroom -
                      (ssize_t)vram_capacity;
-    deficit_delta = deficit_sync + (ssize_t)total_vram_usage -
-                    (ssize_t)total_vram_last_check + (ssize_t)size;
-    deficit = MAX(deficit_simple, deficit_delta) + (ssize_t)extra_vram_headroom;
+    deficit = deficit_simple;
+    if (deficit_sync_valid) {
+        ssize_t deficit_delta = deficit_sync + (ssize_t)total_vram_usage -
+                                (ssize_t)total_vram_last_check + (ssize_t)size;
+        if (deficit_delta >= deficit_simple) {
+            deficit = deficit_delta;
+            use_simple = false;
+        }
+    }
+    deficit += (ssize_t)extra_vram_headroom;
     if (deficit > 0) {
         log(DEBUG, "%s: Prevailing Method: %s Deficit: %zu Extra Headroom: %zu Alloc Size %zu\n", __func__,
-            deficit_simple > deficit_delta ? "simple" : prevailing_deficit_method,
+            use_simple ? "simple" : prevailing_deficit_method,
             (size_t)deficit / M, (size_t)extra_vram_headroom / M, size / M);
     }
     return deficit;
