@@ -74,7 +74,6 @@ static THREAD_FUNC xfer_file_worker(void *arg) {
         }
         mutex_unlock(task.wait->mutex);
     }
-    xfer_file_thread_cleanup();
     return 0;
 }
 
@@ -156,6 +155,7 @@ bool xfer_file_write(XferFileHandle file_handle, uint64_t offset, void *source, 
 
 bool xfer_file_init(void) {
     memset(&g_xfer_file_reader, 0, sizeof(g_xfer_file_reader));
+    xfer_file_plat_init();
     g_xfer_file_reader.mutex = mutex_create();
     g_xfer_file_reader.has_items = condvar_create();
     g_xfer_file_reader.has_space = condvar_create();
@@ -191,4 +191,5 @@ void xfer_file_cleanup(void) {
     condvar_destroy(g_xfer_file_reader.has_items);
     mutex_destroy(g_xfer_file_reader.mutex);
     memset(&g_xfer_file_reader, 0, sizeof(g_xfer_file_reader));
+    xfer_file_plat_cleanup();
 }
