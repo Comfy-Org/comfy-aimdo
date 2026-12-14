@@ -27,32 +27,85 @@ static bool is_tmpfs_fd(int fd) {
 
 /* ---- Minimal mock CUDA/devctx harness for CPU-only hostbuf tests ---- */
 AimdoCudaDispatch g_cuda;
-static AimdoContext g_mock_devctx;
-_Thread_local AimdoContext *g_devctx = &g_mock_devctx;
+static AimdoContext g_mock_devctxs[2];
+_Thread_local AimdoContext *g_devctx = &g_mock_devctxs[0];
 
 static int g_mock_htod_calls = 0;
 static int g_mock_dtoh_calls = 0;
 static int g_mock_stream_sync_calls = 0;
 static int g_mock_ctx_sync_calls = 0;
+static int g_mock_alloc_host_calls = 0;
+static int g_mock_free_host_calls = 0;
+static int g_mock_event_create_calls = 0;
+static int g_mock_event_destroy_calls = 0;
+static int g_mock_event_record_calls = 0;
+static int g_mock_event_sync_calls = 0;
+static int g_mock_ctx_push_calls = 0;
+static int g_mock_ctx_pop_calls = 0;
+static int g_mock_primary_retain_calls = 0;
+static int g_mock_primary_release_calls = 0;
+static int g_mock_hip_set_device_calls = 0;
+
+static int g_mock_fail_alloc_host = 0;
+static int g_mock_fail_event_create = 0;
+static int g_mock_fail_event_record = 0;
+static int g_mock_fail_event_sync = 0;
+static int g_mock_fail_stream_sync = 0;
+static CUevent g_mock_fail_sync_event = NULL;
+
+static uintptr_t g_mock_next_event_id = 0x1000;
+static int g_mock_ctx_stack[16];
+static int g_mock_ctx_depth = 0; /* 0 = no current context */
+static int g_mock_primary_refcount[2] = {0, 0};
+static int g_mock_last_alloc_dev = -1;
+static int g_mock_last_event_create_dev = -1;
+static int g_mock_last_event_record_dev = -1;
+static int g_mock_last_event_sync_dev = -1;
+static int g_mock_last_htod_dev = -1;
+static int g_mock_last_free_dev = -1;
+
 static const void *g_mock_last_htod_src = NULL;
 static uintptr_t g_mock_htod_srcs[256];
 static size_t g_mock_htod_src_count = 0;
 
+static int mock_current_device(void) {
+    return g_mock_ctx_depth > 0 ? g_mock_ctx_stack[g_mock_ctx_depth - 1] : -1;
+}
+
+static void mock_set_current_device_stack(int dev) {
+    if (dev < 0) {
+        g_mock_ctx_depth = 0;
+    } else {
+        g_mock_ctx_depth = 1;
+        g_mock_ctx_stack[0] = dev;
+    }
+}
+
 bool set_devctx_for_device(int device) {
-    if (device != 0) {
+    if (device < 0 || device >= 2) {
+        set_devctx(NULL);
         return false;
     }
-    set_devctx(&g_mock_devctx);
+    set_devctx(&g_mock_devctxs[device]);
     return true;
 }
 
-void hostbuf_file_reader_reclaim_all_devctxs(void) {
-    set_devctx(&g_mock_devctx);
-    hostbuf_file_reader_cleanup();
-}
-
 bool hostbuf_file_reader_init(void);
+bool hostbuf_file_reader_cleanup_current(void);
 void hostbuf_file_reader_destroy(void);
+
+bool hostbuf_file_reader_reclaim_all_devctxs(void) {
+    AimdoContext *prev = g_devctx;
+    bool all_ok = true;
+    for (int i = 0; i < 2; i++) {
+        set_devctx(&g_mock_devctxs[i]);
+        if (!hostbuf_file_reader_cleanup_current()) {
+            all_ok = false;
+        }
+    }
+    set_devctx(prev);
+    return all_ok;
+}
 
 static CUresult CUDAAPI mock_cuGetErrorString(CUresult error, const char **pStr) {
     (void)error;
@@ -60,7 +113,80 @@ static CUresult CUDAAPI mock_cuGetErrorString(CUresult error, const char **pStr)
     return CUDA_SUCCESS;
 }
 
+static CUresult CUDAAPI mock_cuDeviceGet(CUdevice *device, int ordinal) {
+    if (!device || ordinal < 0 || ordinal >= 2) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    *device = (CUdevice)ordinal;
+    return CUDA_SUCCESS;
+}
+
+static CUresult CUDAAPI mock_cuCtxGetDevice(CUdevice *device) {
+    if (!device || g_mock_ctx_depth <= 0) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    *device = (CUdevice)g_mock_ctx_stack[g_mock_ctx_depth - 1];
+    return CUDA_SUCCESS;
+}
+
+static CUresult CUDAAPI mock_cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
+    if (!pctx || dev < 0 || dev >= 2) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    g_mock_primary_retain_calls++;
+    g_mock_primary_refcount[dev]++;
+    *pctx = (CUcontext)(uintptr_t)(0xC000 + (uintptr_t)dev);
+    return CUDA_SUCCESS;
+}
+
+static CUresult CUDAAPI mock_cuDevicePrimaryCtxRelease(CUdevice dev) {
+    if (dev < 0 || dev >= 2 || g_mock_primary_refcount[dev] <= 0) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    g_mock_primary_release_calls++;
+    g_mock_primary_refcount[dev]--;
+    return CUDA_SUCCESS;
+}
+
+static CUresult CUDAAPI mock_cuCtxPushCurrent(CUcontext ctx) {
+    uintptr_t raw = (uintptr_t)ctx;
+    if (raw < 0xC000 || raw >= 0xC002 || g_mock_ctx_depth >= (int)ARRAY_SIZE(g_mock_ctx_stack)) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    g_mock_ctx_push_calls++;
+    g_mock_ctx_stack[g_mock_ctx_depth++] = (int)(raw - 0xC000);
+    return CUDA_SUCCESS;
+}
+
+static CUresult CUDAAPI mock_cuCtxPopCurrent(CUcontext *pctx) {
+    if (g_mock_ctx_depth <= 0) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    g_mock_ctx_pop_calls++;
+    int dev = g_mock_ctx_stack[--g_mock_ctx_depth];
+    if (pctx) {
+        *pctx = (CUcontext)(uintptr_t)(0xC000 + (uintptr_t)dev);
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult CUDAAPI mock_hipSetDevice(int deviceId) {
+    if (deviceId < 0 || deviceId >= 2) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    g_mock_hip_set_device_calls++;
+    mock_set_current_device_stack(deviceId);
+    return CUDA_SUCCESS;
+}
+
 static CUresult CUDAAPI mock_cuMemAllocHost(void **pp, size_t bytesize) {
+    g_mock_alloc_host_calls++;
+    g_mock_last_alloc_dev = mock_current_device();
+    if (g_mock_fail_alloc_host > 0) {
+        g_mock_fail_alloc_host--;
+        *pp = NULL;
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     if (posix_memalign(pp, 4096, bytesize) != 0) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
@@ -69,35 +195,60 @@ static CUresult CUDAAPI mock_cuMemAllocHost(void **pp, size_t bytesize) {
 }
 
 static CUresult CUDAAPI mock_cuMemFreeHost(void *p) {
+    g_mock_free_host_calls++;
+    g_mock_last_free_dev = mock_current_device();
     free(p);
     return CUDA_SUCCESS;
 }
 
 static CUresult CUDAAPI mock_cuEventCreate(CUevent *phEvent, unsigned int flags) {
     (void)flags;
-    *phEvent = (CUevent)(uintptr_t)0x1234;
+    g_mock_event_create_calls++;
+    g_mock_last_event_create_dev = mock_current_device();
+    if (g_mock_fail_event_create > 0) {
+        g_mock_fail_event_create--;
+        *phEvent = NULL;
+        return CUDA_ERROR_UNKNOWN;
+    }
+    *phEvent = (CUevent)(g_mock_next_event_id++);
     return CUDA_SUCCESS;
 }
 
 static CUresult CUDAAPI mock_cuEventDestroy(CUevent hEvent) {
     (void)hEvent;
+    g_mock_event_destroy_calls++;
     return CUDA_SUCCESS;
 }
 
 static CUresult CUDAAPI mock_cuEventRecord(CUevent hEvent, CUstream hStream) {
     (void)hEvent;
     (void)hStream;
+    g_mock_event_record_calls++;
+    g_mock_last_event_record_dev = mock_current_device();
+    if (g_mock_fail_event_record > 0) {
+        g_mock_fail_event_record--;
+        return CUDA_ERROR_UNKNOWN;
+    }
     return CUDA_SUCCESS;
 }
 
 static CUresult CUDAAPI mock_cuEventSynchronize(CUevent hEvent) {
-    (void)hEvent;
+    g_mock_event_sync_calls++;
+    g_mock_last_event_sync_dev = mock_current_device();
+    if (g_mock_fail_sync_event && hEvent == g_mock_fail_sync_event) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    if (g_mock_fail_event_sync > 0) {
+        g_mock_fail_event_sync--;
+        return CUDA_ERROR_UNKNOWN;
+    }
     return CUDA_SUCCESS;
 }
 
 static CUresult CUDAAPI mock_cuMemcpyHtoDAsync(CUdeviceptr dst, const void *src,
                                                size_t bytes, CUstream hStream) {
     (void)hStream;
+    g_mock_last_htod_dev = mock_current_device();
     memcpy((void *)(uintptr_t)dst, src, bytes);
     g_mock_htod_calls++;
     g_mock_last_htod_src = src;
@@ -118,6 +269,10 @@ static CUresult CUDAAPI mock_cuMemcpyDtoHAsync(void *dst, CUdeviceptr src,
 static CUresult CUDAAPI mock_cuStreamSynchronize(CUstream hStream) {
     (void)hStream;
     g_mock_stream_sync_calls++;
+    if (g_mock_fail_stream_sync > 0) {
+        g_mock_fail_stream_sync--;
+        return CUDA_ERROR_UNKNOWN;
+    }
     return CUDA_SUCCESS;
 }
 
@@ -126,16 +281,66 @@ static CUresult CUDAAPI mock_cuCtxSynchronize(void) {
     return CUDA_SUCCESS;
 }
 
+static void reset_mock_faults_and_counters(void) {
+    g_mock_htod_calls = 0;
+    g_mock_dtoh_calls = 0;
+    g_mock_stream_sync_calls = 0;
+    g_mock_ctx_sync_calls = 0;
+    g_mock_alloc_host_calls = 0;
+    g_mock_free_host_calls = 0;
+    g_mock_event_create_calls = 0;
+    g_mock_event_destroy_calls = 0;
+    g_mock_event_record_calls = 0;
+    g_mock_event_sync_calls = 0;
+    g_mock_ctx_push_calls = 0;
+    g_mock_ctx_pop_calls = 0;
+    g_mock_primary_retain_calls = 0;
+    g_mock_primary_release_calls = 0;
+    g_mock_hip_set_device_calls = 0;
+    g_mock_fail_alloc_host = 0;
+    g_mock_fail_event_create = 0;
+    g_mock_fail_event_record = 0;
+    g_mock_fail_event_sync = 0;
+    g_mock_fail_stream_sync = 0;
+    g_mock_fail_sync_event = NULL;
+    g_mock_htod_src_count = 0;
+    g_mock_last_alloc_dev = -1;
+    g_mock_last_event_create_dev = -1;
+    g_mock_last_event_record_dev = -1;
+    g_mock_last_event_sync_dev = -1;
+    g_mock_last_htod_dev = -1;
+    g_mock_last_free_dev = -1;
+}
+
 static void init_mock_cuda(void) {
-    if (g_mock_devctx._hostbuf_file_reader_lock) {
-        set_devctx(&g_mock_devctx);
-        hostbuf_file_reader_destroy();
+    for (int i = 0; i < 2; i++) {
+        if (g_mock_devctxs[i]._hostbuf_file_reader_lock) {
+            set_devctx(&g_mock_devctxs[i]);
+            hostbuf_file_reader_destroy();
+        }
     }
     memset(&g_cuda, 0, sizeof(g_cuda));
-    memset(&g_mock_devctx, 0, sizeof(g_mock_devctx));
-    set_devctx(&g_mock_devctx);
-    assert(hostbuf_file_reader_init());
+    memset(g_mock_devctxs, 0, sizeof(g_mock_devctxs));
+    g_mock_primary_refcount[0] = 0;
+    g_mock_primary_refcount[1] = 0;
+    g_mock_next_event_id = 0x1000;
+    reset_mock_faults_and_counters();
+    mock_set_current_device_stack(0);
+
+    for (int i = 0; i < 2; i++) {
+        g_mock_devctxs[i]._device_id = i;
+        set_devctx(&g_mock_devctxs[i]);
+        assert(hostbuf_file_reader_init());
+    }
+    set_devctx(&g_mock_devctxs[0]);
+
     g_cuda.p_cuGetErrorString = mock_cuGetErrorString;
+    g_cuda.p_cuDeviceGet = mock_cuDeviceGet;
+    g_cuda.p_cuCtxGetDevice = mock_cuCtxGetDevice;
+    g_cuda.p_cuDevicePrimaryCtxRetain = mock_cuDevicePrimaryCtxRetain;
+    g_cuda.p_cuDevicePrimaryCtxRelease = mock_cuDevicePrimaryCtxRelease;
+    g_cuda.p_cuCtxPushCurrent = mock_cuCtxPushCurrent;
+    g_cuda.p_cuCtxPopCurrent = mock_cuCtxPopCurrent;
     g_cuda.p_cuMemAllocHost = mock_cuMemAllocHost;
     g_cuda.p_cuMemFreeHost = mock_cuMemFreeHost;
     g_cuda.p_cuEventCreate = mock_cuEventCreate;
@@ -568,6 +773,245 @@ static void test_env_parsing_validation(void) {
     printf("PASS test_env_parsing_validation\n");
 }
 
+/* ---- Test 7: Staging fault injection (OOM, event failures, quarantine, context guard) ---- */
+static void test_hostbuf_fault_injection_and_ctx_guard(void) {
+    const size_t file_sz = 256 * 1024;
+    char path[] = "/tmp/aimdo_test_fi_XXXXXX";
+    int fd = create_pattern_file(path, file_sz, 0x66);
+    uint8_t *dst = calloc(1, 64 * 1024);
+    CHECK(dst != NULL);
+
+    /* 7a) Pinned-memory OOM on default stream (NULL) must NOT publish a null-buffer active slot */
+    init_mock_cuda();
+    g_mock_fail_alloc_host = 1;
+    CHECK(!hostbuf_file_reader_read(0, (uint64_t)fd, 0, 4096, NULL, (uint64_t)(uintptr_t)dst, false));
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_active == -1);
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer == NULL);
+    /* Retry on default stream (NULL) must succeed cleanly without NULL deref */
+    CHECK(hostbuf_file_reader_read(0, (uint64_t)fd, 0, 4096, NULL, (uint64_t)(uintptr_t)dst, false));
+    CHECK(dst[0] == (uint8_t)0x66);
+    CHECK(hostbuf_file_reader_reclaim(0));
+
+    /* 7b) cuEventCreate failure after cuMemAllocHost must free newly allocated buffer and not publish slot */
+    init_mock_cuda();
+    g_mock_fail_event_create = 1;
+    CHECK(!hostbuf_file_reader_read(0, (uint64_t)fd, 0, 4096, NULL, (uint64_t)(uintptr_t)dst, false));
+    CHECK(g_mock_alloc_host_calls == 1);
+    CHECK(g_mock_free_host_calls == 1);
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_active == -1);
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer == NULL);
+    /* Subsequent retry succeeds */
+    CHECK(hostbuf_file_reader_read(0, (uint64_t)fd, 4096, 4096, NULL, (uint64_t)(uintptr_t)dst, false));
+    CHECK(dst[0] == (uint8_t)((4096 * 31 + 0x66) & 0xff));
+    CHECK(hostbuf_file_reader_reclaim(0));
+
+    /* 7c) cuEventRecord failure after async HtoD: synchronizes stream; when sync succeeds, slot is drained and reusable */
+    init_mock_cuda();
+    g_mock_fail_event_record = 1;
+    CHECK(!hostbuf_file_reader_read(0, (uint64_t)fd, 0, 4096, (cudaStream_t)(uintptr_t)0x11,
+                                    (uint64_t)(uintptr_t)dst, false));
+    CHECK(g_mock_htod_calls == 1);
+    CHECK(g_mock_stream_sync_calls == 1);
+    CHECK(!g_mock_devctxs[0]._hostbuf_file_reader_slots[0].quarantined);
+    CHECK(!g_mock_devctxs[0]._hostbuf_file_reader_slots[0].has_event);
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_active == -1);
+    /* Reclaim succeeds cleanly because stream sync confirmed completion */
+    CHECK(hostbuf_file_reader_reclaim(0));
+    CHECK(g_mock_free_host_calls == 1);
+
+    /* 7d) cuEventRecord failure + cuStreamSynchronize failure -> slot quarantined, skipped on reuse, never freed by cleanup */
+    init_mock_cuda();
+    g_mock_fail_event_record = 1;
+    g_mock_fail_stream_sync = 1;
+    CHECK(!hostbuf_file_reader_read(0, (uint64_t)fd, 0, 4096, (cudaStream_t)(uintptr_t)0x11,
+                                    (uint64_t)(uintptr_t)dst, false));
+    CHECK(g_mock_stream_sync_calls == 1);
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[0].quarantined);
+    uint8_t *quarantined_buf = g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer;
+    CHECK(quarantined_buf != NULL);
+
+    /* Subsequent read must skip quarantined slot 0 and use slot 1 */
+    CHECK(hostbuf_file_reader_read(0, (uint64_t)fd, 8192, 4096, (cudaStream_t)(uintptr_t)0x22,
+                                   (uint64_t)(uintptr_t)dst, false));
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_active == 1);
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[1].buffer != NULL);
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[1].buffer != quarantined_buf);
+
+    /* Reclaim must free healthy slot 1, MUST NOT free quarantined slot 0, and return false */
+    g_mock_free_host_calls = 0;
+    CHECK(!hostbuf_file_reader_reclaim(0));
+    CHECK(g_mock_free_host_calls == 1); /* Only slot 1 freed */
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[0].quarantined);
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer == quarantined_buf);
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[1].buffer == NULL);
+    /* Manually release the intentionally-quarantined test buffer to keep valgrind/ASAN happy */
+    free(quarantined_buf);
+    g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer = NULL;
+
+    /* 7e) cuEventSynchronize failure during cleanup must quarantine and NOT free the in-flight buffer */
+    init_mock_cuda();
+    CHECK(hostbuf_file_reader_read(0, (uint64_t)fd, 0, 4096, (cudaStream_t)(uintptr_t)0x11,
+                                   (uint64_t)(uintptr_t)dst, false));
+    CHECK(hostbuf_file_reader_read(0, (uint64_t)fd, 4096, 4096, (cudaStream_t)(uintptr_t)0x22,
+                                   (uint64_t)(uintptr_t)dst, false));
+    uint8_t *slot0_buf = g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer;
+    CUevent slot0_ev = g_mock_devctxs[0]._hostbuf_file_reader_slots[0].event;
+    CHECK(slot0_buf != NULL && slot0_ev != NULL);
+    g_mock_fail_sync_event = slot0_ev;
+    g_mock_free_host_calls = 0;
+    g_mock_event_destroy_calls = 0;
+    CHECK(!hostbuf_file_reader_reclaim(0));
+    /* Slot 0 must remain quarantined and unfreed; slot 1 must be freed */
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[0].quarantined);
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer == slot0_buf);
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[1].buffer == NULL);
+    CHECK(g_mock_free_host_calls == 1);
+    CHECK(g_mock_event_destroy_calls == 1);
+    free(slot0_buf);
+    g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer = NULL;
+
+    /* 7f) Single-read and batch uint64 overflow guards (both offset+size and device_ptr+size) */
+    init_mock_cuda();
+    CHECK(!hostbuf_file_reader_read(0, (uint64_t)fd, UINT64_MAX - 8, 16, NULL,
+                                    (uint64_t)(uintptr_t)dst, false));
+    CHECK(!hostbuf_file_reader_read(0, (uint64_t)fd, 0, 16, NULL,
+                                    UINT64_MAX - 8, false));
+    {
+        uint64_t bo[2] = {0, 0};
+        uint64_t bs[2] = {16, 16};
+        uint64_t bd[2] = {(uint64_t)(uintptr_t)dst, UINT64_MAX - 8};
+        g_mock_htod_calls = 0;
+        CHECK(!hostbuf_file_reader_read_batch(0, (uint64_t)fd, bo, bs, bd, 2, NULL, false));
+        CHECK(g_mock_htod_calls == 0);
+    }
+
+    /* 7g) Cross-device CUDA primary-context push/pop: thread on GPU 0 doing GPU 1 transfer & reclaim */
+    init_mock_cuda();
+    mock_set_current_device_stack(0);
+    set_devctx(&g_mock_devctxs[0]);
+    CHECK(hostbuf_file_reader_read(1, (uint64_t)fd, 0, 4096, (cudaStream_t)(uintptr_t)0x33,
+                                   (uint64_t)(uintptr_t)dst, false));
+    /* Every CUDA call must have executed under GPU 1's context */
+    CHECK(g_mock_last_alloc_dev == 1);
+    CHECK(g_mock_last_event_create_dev == 1);
+    CHECK(g_mock_last_htod_dev == 1);
+    CHECK(g_mock_last_event_record_dev == 1);
+    /* Caller thread's context and aimdo TLS devctx must be restored to GPU 0 */
+    CHECK(mock_current_device() == 0);
+    CHECK(g_devctx == &g_mock_devctxs[0]);
+    CHECK(g_mock_ctx_push_calls == 1 && g_mock_ctx_pop_calls == 1);
+    CHECK(g_mock_primary_retain_calls == 1 && g_mock_primary_refcount[1] == 1);
+
+    /* Reclaim GPU 1 from thread on GPU 0: switches to GPU 1 for sync/free, restores GPU 0, releases primary ctx */
+    CHECK(hostbuf_file_reader_reclaim(1));
+    CHECK(g_mock_last_event_sync_dev == 1);
+    CHECK(g_mock_last_free_dev == 1);
+    CHECK(mock_current_device() == 0);
+    CHECK(g_devctx == &g_mock_devctxs[0]);
+    CHECK(g_mock_primary_release_calls == 1 && g_mock_primary_refcount[1] == 0);
+
+    /* 7h) Cross-device without any context-switch API must fail safely instead of running on wrong GPU */
+    init_mock_cuda();
+    mock_set_current_device_stack(0);
+    g_cuda.p_cuDevicePrimaryCtxRetain = NULL;
+    g_cuda.p_cuDevicePrimaryCtxRelease = NULL;
+    g_cuda.p_cuCtxPushCurrent = NULL;
+    g_cuda.p_cuCtxPopCurrent = NULL;
+    g_cuda.p_hipSetDevice = NULL;
+    CHECK(!hostbuf_file_reader_read(1, (uint64_t)fd, 0, 4096, NULL, (uint64_t)(uintptr_t)dst, false));
+    CHECK(g_mock_alloc_host_calls == 0);
+    CHECK(g_mock_event_create_calls == 0);
+    CHECK(g_mock_htod_calls == 0);
+
+    /* 7i) HIP hipSetDevice fallback path: switches GPU 0 -> GPU 1 and restores GPU 0 */
+    g_cuda.p_hipSetDevice = mock_hipSetDevice;
+    CHECK(hostbuf_file_reader_read(1, (uint64_t)fd, 0, 4096, NULL, (uint64_t)(uintptr_t)dst, false));
+    CHECK(g_mock_last_alloc_dev == 1);
+    CHECK(g_mock_last_event_create_dev == 1);
+    CHECK(g_mock_last_htod_dev == 1);
+    CHECK(mock_current_device() == 0);
+    CHECK(g_mock_hip_set_device_calls == 2); /* set(1) + restore(0) */
+    CHECK(hostbuf_file_reader_reclaim(-1));
+    CHECK(mock_current_device() == 0);
+
+    /* 7j) All slots quarantined -> subsequent read fails cleanly without reusing any slot */
+    init_mock_cuda();
+    uint8_t *qbufs[HOSTBUF_FILE_READER_SLOTS] = {0};
+    for (int s = 0; s < HOSTBUF_FILE_READER_SLOTS; s++) {
+        g_mock_fail_event_record = 1;
+        g_mock_fail_stream_sync = 1;
+        CHECK(!hostbuf_file_reader_read(0, (uint64_t)fd, 0, 4096,
+                                        (cudaStream_t)(uintptr_t)(0x100 + s),
+                                        (uint64_t)(uintptr_t)dst, false));
+        CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[s].quarantined);
+        qbufs[s] = g_mock_devctxs[0]._hostbuf_file_reader_slots[s].buffer;
+        CHECK(qbufs[s] != NULL);
+    }
+    g_mock_htod_calls = 0;
+    CHECK(!hostbuf_file_reader_read(0, (uint64_t)fd, 0, 4096,
+                                    (cudaStream_t)(uintptr_t)0x200,
+                                    (uint64_t)(uintptr_t)dst, false));
+    CHECK(g_mock_htod_calls == 0);
+    g_mock_free_host_calls = 0;
+    CHECK(!hostbuf_file_reader_reclaim(0));
+    CHECK(g_mock_free_host_calls == 0);
+    for (int s = 0; s < HOSTBUF_FILE_READER_SLOTS; s++) {
+        free(qbufs[s]);
+        g_mock_devctxs[0]._hostbuf_file_reader_slots[s].buffer = NULL;
+    }
+
+    /* 7k) Event sync failure during slot reuse in hostbuf_file_reader_next quarantines bad slot */
+    init_mock_cuda();
+    for (int s = 0; s < HOSTBUF_FILE_READER_SLOTS; s++) {
+        CHECK(hostbuf_file_reader_read(0, (uint64_t)fd, (uint64_t)s * 4096, 4096,
+                                       (cudaStream_t)(uintptr_t)(0x300 + s),
+                                       (uint64_t)(uintptr_t)dst, false));
+    }
+    /* Next slot in ring is slot 0; fail its cuEventSynchronize */
+    CUevent reuse_ev0 = g_mock_devctxs[0]._hostbuf_file_reader_slots[0].event;
+    uint8_t *reuse_buf0 = g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer;
+    g_mock_fail_sync_event = reuse_ev0;
+    CHECK(!hostbuf_file_reader_read(0, (uint64_t)fd, 0, 4096,
+                                    (cudaStream_t)(uintptr_t)0x400,
+                                    (uint64_t)(uintptr_t)dst, false));
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[0].quarantined);
+    /* Subsequent read must skip quarantined slot 0 and succeed on slot 1 */
+    CHECK(hostbuf_file_reader_read(0, (uint64_t)fd, 0, 4096,
+                                   (cudaStream_t)(uintptr_t)0x401,
+                                   (uint64_t)(uintptr_t)dst, false));
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_active == 1);
+    CHECK(!hostbuf_file_reader_reclaim(0));
+    CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer == reuse_buf0);
+    free(reuse_buf0);
+    g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer = NULL;
+
+    /* 7l) Batch read where cuEventRecord + cuStreamSynchronize fail quarantines slot */
+    init_mock_cuda();
+    {
+        uint64_t bo[2] = {0, 4096};
+        uint64_t bs[2] = {4096, 4096};
+        uint64_t bd[2] = {(uint64_t)(uintptr_t)dst, (uint64_t)(uintptr_t)(dst + 4096)};
+        g_mock_fail_event_record = 1;
+        g_mock_fail_stream_sync = 1;
+        CHECK(!hostbuf_file_reader_read_batch(0, (uint64_t)fd, bo, bs, bd, 2,
+                                              (cudaStream_t)(uintptr_t)0x500, false));
+        CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[0].quarantined);
+        CHECK(g_mock_devctxs[0]._hostbuf_file_reader_active == -1);
+        uint8_t *qb = g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer;
+        CHECK(qb != NULL);
+        CHECK(!hostbuf_file_reader_reclaim(0));
+        CHECK(g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer == qb);
+        free(qb);
+        g_mock_devctxs[0]._hostbuf_file_reader_slots[0].buffer = NULL;
+    }
+
+    free(dst);
+    close(fd);
+    unlink(path);
+    init_mock_cuda();
+    printf("PASS test_hostbuf_fault_injection_and_ctx_guard\n");
+}
+
 int main(void) {
     init_mock_cuda();
     CHECK(xfer_file_init());
@@ -593,6 +1037,7 @@ int main(void) {
     test_hostbuf_batch_and_writer();
     test_env_parsing_validation();
     test_surviving_thread_reinit_cycles(fd, sz);
+    test_hostbuf_fault_injection_and_ctx_guard();
 
     close(fd);
     unlink(path);

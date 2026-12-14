@@ -58,17 +58,22 @@ static AimdoContext *g_all_devctxs;
 static size_t g_all_devctx_count;
 
 bool hostbuf_file_reader_init(void);
+bool hostbuf_file_reader_cleanup_current(void);
 void hostbuf_file_reader_cleanup(void);
 void hostbuf_file_reader_destroy(void);
 
-void hostbuf_file_reader_reclaim_all_devctxs(void) {
+bool hostbuf_file_reader_reclaim_all_devctxs(void) {
     AimdoContext *prev = g_devctx;
+    bool all_ok = true;
 
     for (size_t i = 0; i < g_all_devctx_count; i++) {
         set_devctx(&g_all_devctxs[i]);
-        hostbuf_file_reader_cleanup();
+        if (!hostbuf_file_reader_cleanup_current()) {
+            all_ok = false;
+        }
     }
     set_devctx(prev);
+    return all_ok;
 }
 
 SHARED_EXPORT
@@ -257,6 +262,8 @@ bool init(const int *cuda_device_ids, const uint64_t *extra_vram_headrooms, size
         devctx->_extra_vram_headroom = extra_vram_headrooms[i];
         devctx->_malloc_async_clamp = UINT64_MAX;
         devctx->_hostbuf_file_reader_active = -1;
+        devctx->_hostbuf_file_reader_cursor = 0;
+        devctx->_hostbuf_file_reader_primary_ctx = NULL;
         set_devctx(devctx);
 
         if (!allocations_init() ||

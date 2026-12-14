@@ -260,11 +260,28 @@ bool hostbuf_read_file_slice(void *hostbuf_ptr, int device,
         }
         return true;
     }
-    if (device < 0 || !set_devctx_for_device(device)) {
+    if (device < 0 ||
+        file_offset > UINT64_MAX - size ||
+        device_ptr > UINT64_MAX - size) {
         log(AIMDO_LOG_ERROR, "%s: device validation failed device_ptr=%p device=%d\n",
             __func__, (void *)(uintptr_t)device_ptr, device);
         return false;
     }
+    AimdoContext *prev_devctx = g_devctx;
+    if (!set_devctx_for_device(device)) {
+        set_devctx(prev_devctx);
+        log(AIMDO_LOG_ERROR, "%s: device validation failed device_ptr=%p device=%d\n",
+            __func__, (void *)(uintptr_t)device_ptr, device);
+        return false;
+    }
+    AimdoDeviceCtxGuard ctx_guard;
+    if (!aimdo_device_ctx_enter(device, NULL, &ctx_guard)) {
+        set_devctx(prev_devctx);
+        log(AIMDO_LOG_ERROR, "%s: failed to establish GPU context for device=%d\n",
+            __func__, device);
+        return false;
+    }
+    bool ok = true;
     for (uint64_t done = 0; done < size; done += HOSTBUF_STREAM_WINDOW) {
         size_t chunk = (size_t)MIN(HOSTBUF_STREAM_WINDOW, size - done);
 
@@ -273,7 +290,8 @@ bool hostbuf_read_file_slice(void *hostbuf_ptr, int device,
             log(AIMDO_LOG_ERROR, "%s: file read failed handle=0x%llx file_offset=%llu size=%zu host_offset=%llu\n",
                 __func__, (ull)file_handle, (ull)(file_offset + done), chunk,
                 (ull)(offset + done));
-            return false;
+            ok = false;
+            break;
         }
         CUresult copy_result = cuMemcpyHtoDAsync((CUdeviceptr)(device_ptr + done),
                                                  host + done, chunk, (CUstream)stream);
@@ -281,10 +299,13 @@ bool hostbuf_read_file_slice(void *hostbuf_ptr, int device,
             log(AIMDO_LOG_ERROR, "%s: device copy failed result=%d device_ptr=%p device=%d stream=%p size=%zu\n",
                 __func__, (int)copy_result, (void *)(uintptr_t)(device_ptr + done),
                 device, (void *)stream, chunk);
-            return false;
+            ok = false;
+            break;
         }
     }
-    return true;
+    aimdo_device_ctx_leave(&ctx_guard);
+    set_devctx(prev_devctx);
+    return ok;
 }
 
 SHARED_EXPORT

@@ -153,16 +153,35 @@ if control.lib is not None:
 _UINT64_MAX = (1 << 64) - 1
 
 
-def _validate_u64(value, name):
+def _validate_int(value, name):
     if isinstance(value, bool):
         raise TypeError(f"{name} must be an int")
     try:
-        iv = operator.index(value)
+        return operator.index(value)
     except TypeError as exc:
         raise TypeError(f"{name} must be an int") from exc
+
+
+def _validate_u64(value, name):
+    iv = _validate_int(value, name)
     if iv < 0 or iv > _UINT64_MAX:
         raise ValueError(f"{name} must be in [0, {_UINT64_MAX}]")
     return iv
+
+
+def _validate_transfer_span(file_offset, size, device_ptr, index=None):
+    prefix = "" if index is None else f"item {index}: "
+    off = _validate_u64(file_offset, f"{prefix}file_offset")
+    sz = _validate_u64(size, f"{prefix}size")
+    dptr = _validate_u64(device_ptr, f"{prefix}device_ptr")
+    if sz > 0:
+        if dptr == 0:
+            raise ValueError(f"{prefix}device_ptr must be non-zero for non-empty transfer")
+        if off > _UINT64_MAX - sz:
+            raise ValueError(f"{prefix}file_offset + size overflows uint64")
+        if dptr > _UINT64_MAX - sz:
+            raise ValueError(f"{prefix}device_ptr + size overflows uint64")
+    return off, sz, dptr
 
 
 def _file_handle(file_obj):
@@ -175,11 +194,15 @@ def _file_handle(file_obj):
 
 def read_file_to_device(file_obj, file_offset, size, stream, device_ptr, device, mark_cold=True):
     cur_lib = _get_lib()
-    file_offset = _validate_u64(file_offset, "file_offset")
-    size = _validate_u64(size, "size")
-    device_ptr = _validate_u64(device_ptr, "device_ptr")
-    if not cur_lib.hostbuf_file_reader_read(int(device), _file_handle(file_obj),
-                                            file_offset, size, int(stream) or None,
+    file_offset, size, device_ptr = _validate_transfer_span(file_offset, size, device_ptr)
+    dev = _validate_int(device, "device")
+    if dev < 0:
+        raise ValueError("device must be non-negative")
+    stream_val = _validate_u64(0 if stream is None else stream, "stream")
+    if size == 0:
+        return
+    if not cur_lib.hostbuf_file_reader_read(dev, _file_handle(file_obj),
+                                            file_offset, size, stream_val or None,
                                             device_ptr, bool(mark_cold)):
         raise RuntimeError("hostbuf_file_reader_read failed")
 
@@ -187,24 +210,34 @@ def read_file_to_device(file_obj, file_offset, size, stream, device_ptr, device,
 def read_file_batch_to_device(file_obj, file_offsets, sizes, device_ptrs, stream, device, mark_cold=True):
     """Read multiple file spans into device memory asynchronously on ``stream``.
 
-    Arguments are validated before starting transfers; HtoD copies are enqueued
-    on ``stream`` and callers must synchronize ``stream`` before consuming the
-    destination buffers on another stream or host. Falls back cleanly to
-    ``hostbuf_file_reader_read`` when running against an older binary that
-    does not export ``hostbuf_file_reader_read_batch``.
+    All spans are validated up front (non-negative uint64 bounds, non-zero
+    destination pointers for non-empty spans, and no uint64 addition overflow)
+    before either native batch or single-read fallback dispatch. HtoD copies are
+    enqueued on ``stream`` and callers must synchronize ``stream`` before
+    consuming the destination buffers on another stream or host.
     """
     cur_lib = _get_lib()
     count = len(file_offsets)
     if count != len(sizes) or count != len(device_ptrs):
         raise ValueError("file_offsets, sizes, and device_ptrs must have equal length")
+    dev = _validate_int(device, "device")
+    if dev < 0:
+        raise ValueError("device must be non-negative")
+    stream_val = _validate_u64(0 if stream is None else stream, "stream")
     if count == 0:
         return
-    offsets = [_validate_u64(x, "file_offsets element") for x in file_offsets]
-    size_vals = [_validate_u64(x, "sizes element") for x in sizes]
-    dptrs = [_validate_u64(x, "device_ptrs element") for x in device_ptrs]
+
+    offsets = []
+    size_vals = []
+    dptrs = []
+    for idx, (raw_off, raw_sz, raw_dptr) in enumerate(zip(file_offsets, sizes, device_ptrs)):
+        off_i, sz_i, dptr_i = _validate_transfer_span(raw_off, raw_sz, raw_dptr, index=idx)
+        offsets.append(off_i)
+        size_vals.append(sz_i)
+        dptrs.append(dptr_i)
+
     handle = _file_handle(file_obj)
-    dev = int(device)
-    stream_arg = int(stream) or None
+    stream_arg = stream_val or None
     cold = bool(mark_cold)
     if _has_read_batch:
         arr_t = ctypes.c_uint64 * count
@@ -255,8 +288,15 @@ def set_cold_policy(force_cold=False, avail_mib=0):
 def write_device_to_file(file_obj, file_offset, size, stream, device_ptr, device):
     """Write through the bounded staging ring; the source stream and file writes finish before return."""
     cur_lib = _get_lib()
-    if not cur_lib.hostbuf_file_writer_write(int(device), _file_handle(file_obj),
-                                             int(file_offset), int(size), int(stream) or None, int(device_ptr)):
+    file_offset, size, device_ptr = _validate_transfer_span(file_offset, size, device_ptr)
+    dev = _validate_int(device, "device")
+    if dev < 0:
+        raise ValueError("device must be non-negative")
+    stream_val = _validate_u64(0 if stream is None else stream, "stream")
+    if size == 0:
+        return
+    if not cur_lib.hostbuf_file_writer_write(dev, _file_handle(file_obj),
+                                             file_offset, size, stream_val or None, device_ptr):
         raise RuntimeError("hostbuf_file_writer_write failed")
 
 
@@ -277,16 +317,16 @@ def reclaim_file_reader(device=-1):
     """Synchronize and release idle pinned staging buffers (up to 192 MiB/device).
 
     Pass ``device >= 0`` to reclaim a specific CUDA device or ``device = -1`` to
-    reclaim across all initialized devices. Returns True when reclaimed.
+    reclaim across all initialized devices. Returns True when targeted/all-device
+    reclamation is supported and succeeds, or False when unsupported (older
+    binaries lacking ``hostbuf_file_reader_reclaim``) or reclamation cannot
+    complete cleanly.
     """
     cur_lib = _get_lib()
-    if _has_reclaim:
-        return bool(cur_lib.hostbuf_file_reader_reclaim(int(device)))
-    cleanup_sym = _get_optional_symbol(cur_lib, "hostbuf_file_reader_cleanup")
-    if cleanup_sym is not None:
-        cleanup_sym()
-        return True
-    return False
+    dev = _validate_int(device, "device")
+    if not _has_reclaim:
+        return False
+    return bool(cur_lib.hostbuf_file_reader_reclaim(dev))
 
 
 class HostBuffer:

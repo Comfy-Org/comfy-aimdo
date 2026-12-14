@@ -67,8 +67,76 @@ def _test_feature_detection_on_legacy_lib():
         assert single_calls[0][1][2] == 0 and single_calls[0][1][3] == 4096
         assert single_calls[1][1][2] == 8192 and single_calls[1][1][3] == 2048
 
-        assert host_buffer.reclaim_file_reader(0) is True
-        assert any(c[0] == "hostbuf_file_reader_cleanup" for c in calls)
+        assert host_buffer.reclaim_file_reader(0) is False
+        assert host_buffer.reclaim_file_reader(-1) is False
+        assert not any(c[0] == "hostbuf_file_reader_cleanup" for c in calls)
+
+        # Pre-validation on legacy fallback must reject invalid entry #2 BEFORE enqueuing entry #1
+        u64_max = (1 << 64) - 1
+        invalid_batches = [
+            ([0, 1], [1, 1], [0x1000, 0]),                        # null device_ptr on item 1
+            ([0, u64_max - 4], [1, 8], [0x1000, 0x2000]),         # offset + size uint64 overflow
+            ([0, 4], [1, 8], [0x1000, u64_max - 4]),              # device_ptr + size uint64 overflow
+            ([0, 1 << 64], [1, 1], [0x1000, 0x2000]),             # offset > uint64 max
+            ([0, -1], [1, 1], [0x1000, 0x2000]),                  # negative offset
+            ([0, 0], [1, -1], [0x1000, 0x2000]),                  # negative size
+        ]
+        calls.clear()
+        for bad_offs, bad_szs, bad_dptrs in invalid_batches:
+            raised = False
+            try:
+                host_buffer.read_file_batch_to_device(
+                    file_obj=7,
+                    file_offsets=bad_offs,
+                    sizes=bad_szs,
+                    device_ptrs=bad_dptrs,
+                    stream=0,
+                    device=0,
+                    mark_cold=True,
+                )
+            except ValueError:
+                raised = True
+            assert raised, f"Expected ValueError for legacy batch {bad_offs}, {bad_szs}, {bad_dptrs}"
+        assert calls == [], f"Legacy fallback dispatched calls despite invalid batch: {calls}"
+
+        # Also verify native batch path pre-validates before calling C
+        setattr(fake, "hostbuf_file_reader_read_batch", fake._make_fn("hostbuf_file_reader_read_batch"))
+        host_buffer._lib_configured = None
+        assert host_buffer.has_read_batch() is True
+        calls.clear()
+        for bad_offs, bad_szs, bad_dptrs in invalid_batches:
+            raised = False
+            try:
+                host_buffer.read_file_batch_to_device(
+                    file_obj=7,
+                    file_offsets=bad_offs,
+                    sizes=bad_szs,
+                    device_ptrs=bad_dptrs,
+                    stream=0,
+                    device=0,
+                    mark_cold=True,
+                )
+            except ValueError:
+                raised = True
+            assert raised, f"Expected ValueError for native batch {bad_offs}, {bad_szs}, {bad_dptrs}"
+        assert calls == [], f"Native batch dispatched calls despite invalid batch: {calls}"
+
+        # Single-read & write pre-validation (null ptr, overflow, negative device)
+        for bad_call in (
+            lambda: host_buffer.read_file_to_device(7, 0, 16, 0, 0, 0),
+            lambda: host_buffer.read_file_to_device(7, u64_max - 4, 16, 0, 0x1000, 0),
+            lambda: host_buffer.read_file_to_device(7, 0, 16, 0, u64_max - 4, 0),
+            lambda: host_buffer.read_file_to_device(7, 0, 16, 0, 0x1000, -1),
+            lambda: host_buffer.write_device_to_file(7, 0, 16, 0, 0, 0),
+            lambda: host_buffer.write_device_to_file(7, u64_max - 4, 16, 0, 0x1000, 0),
+        ):
+            raised = False
+            try:
+                bad_call()
+            except ValueError:
+                raised = True
+            assert raised, "Expected ValueError for invalid single transfer arguments"
+        assert calls == [], f"Single transfer dispatched despite invalid arguments: {calls}"
     finally:
         host_buffer.lib = saved_lib
         host_buffer._lib_configured = saved_cfg
@@ -230,6 +298,34 @@ def _test_concurrent_and_aborted_cuda_reads():
                 post_reclaim_buf.cpu().numpy().tobytes()
                 == raw_bytes[page_size * 10 : page_size * 14]
             )
+
+            # 4) Fresh worker thread without an active CUDA context must establish GPU 0 context cleanly
+            unbound_buf = torch.empty(page_size * 4, dtype=torch.uint8, device="cuda:0")
+            unbound_stream = torch.cuda.Stream(device=0)
+            unbound_err = []
+
+            def unbound_worker():
+                try:
+                    # Intentionally do NOT call torch.cuda.set_device(0) in this thread
+                    host_buffer.read_file_batch_to_device(
+                        fh,
+                        [page_size * 20, page_size * 22],
+                        [page_size * 2, page_size * 2],
+                        [unbound_buf.data_ptr(), unbound_buf.data_ptr() + page_size * 2],
+                        unbound_stream.cuda_stream,
+                        0,
+                        mark_cold=False,
+                    )
+                except BaseException as exc:
+                    unbound_err.append(exc)
+
+            ut = threading.Thread(target=unbound_worker)
+            ut.start()
+            ut.join()
+            assert not unbound_err, f"Unbound-context worker failed: {unbound_err}"
+            unbound_stream.synchronize()
+            assert unbound_buf.cpu().numpy().tobytes() == raw_bytes[page_size * 20 : page_size * 24]
+            assert host_buffer.reclaim_file_reader(0) is True
     finally:
         os.unlink(path)
 

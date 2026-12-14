@@ -183,6 +183,157 @@ static inline int check_cu_impl(CUresult res, const char *label, int oom_level, 
 #define CHECK_CU_OOM_ERROR(x) check_cu_impl((x), #x, AIMDO_LOG_ERROR, DEBUG)
 #define CHECK_CU_ERROR(x) check_cu_impl((x), #x, VVERBOSE, AIMDO_LOG_ERROR)
 
+typedef struct AimdoDeviceCtxGuard {
+    bool active;
+    bool switched;
+    bool use_hip_device;
+    bool release_on_leave;
+    CUdevice target_device;
+    int prev_hip_device;
+} AimdoDeviceCtxGuard;
+
+/* Ensure the calling thread's GPU driver context matches device_id before
+ * creating events, allocating host staging memory, or submitting async copies.
+ * When cached_primary_ctx is provided, a primary context retained for cross-
+ * device access stays retained in *cached_primary_ctx until released cleanly.
+ */
+static inline bool aimdo_device_ctx_enter(int device_id, CUcontext *cached_primary_ctx,
+                                          AimdoDeviceCtxGuard *guard) {
+    if (!guard || device_id < 0) {
+        return false;
+    }
+    memset(guard, 0, sizeof(*guard));
+
+    if (!cuCtxGetDevice) {
+        log(AIMDO_LOG_ERROR, "%s: cuCtxGetDevice is unavailable\n", __func__);
+        return false;
+    }
+
+    CUdevice target_dev = (CUdevice)device_id;
+    if (cuDeviceGet && !CHECK_CU(cuDeviceGet(&target_dev, device_id))) {
+        return false;
+    }
+
+    CUdevice cur_dev = -1;
+    CUresult get_res = cuCtxGetDevice(&cur_dev);
+    if (get_res == CUDA_SUCCESS && cur_dev == target_dev) {
+        guard->active = true;
+        guard->target_device = target_dev;
+        return true;
+    }
+
+    if (g_cuda.p_cuDevicePrimaryCtxRetain &&
+        g_cuda.p_cuDevicePrimaryCtxRelease &&
+        g_cuda.p_cuCtxPushCurrent &&
+        g_cuda.p_cuCtxPopCurrent) {
+        CUcontext ctx = cached_primary_ctx ? *cached_primary_ctx : NULL;
+        bool newly_retained = false;
+
+        if (!ctx) {
+            if (!CHECK_CU(g_cuda.p_cuDevicePrimaryCtxRetain(&ctx, target_dev)) || !ctx) {
+                return false;
+            }
+            newly_retained = true;
+        }
+        if (!CHECK_CU(g_cuda.p_cuCtxPushCurrent(ctx))) {
+            if (newly_retained) {
+                CHECK_CU(g_cuda.p_cuDevicePrimaryCtxRelease(target_dev));
+            }
+            return false;
+        }
+
+        CUdevice verify_dev = -1;
+        if (!CHECK_CU(cuCtxGetDevice(&verify_dev)) || verify_dev != target_dev) {
+            CUcontext popped = NULL;
+            CHECK_CU(g_cuda.p_cuCtxPopCurrent(&popped));
+            if (newly_retained) {
+                CHECK_CU(g_cuda.p_cuDevicePrimaryCtxRelease(target_dev));
+            }
+            log(AIMDO_LOG_ERROR, "%s: pushed context device mismatch got=%d want=%d\n",
+                __func__, (int)verify_dev, (int)target_dev);
+            return false;
+        }
+
+        if (cached_primary_ctx) {
+            if (newly_retained) {
+                *cached_primary_ctx = ctx;
+            }
+            guard->release_on_leave = false;
+        } else {
+            guard->release_on_leave = true;
+        }
+        guard->active = true;
+        guard->switched = true;
+        guard->use_hip_device = false;
+        guard->target_device = target_dev;
+        return true;
+    }
+
+    if (g_cuda.p_hipSetDevice) {
+        int prev_dev = (get_res == CUDA_SUCCESS) ? (int)cur_dev : -1;
+
+        if (!CHECK_CU(g_cuda.p_hipSetDevice((int)target_dev))) {
+            return false;
+        }
+        CUdevice verify_dev = -1;
+        if (!CHECK_CU(cuCtxGetDevice(&verify_dev)) || verify_dev != target_dev) {
+            if (prev_dev >= 0) {
+                CHECK_CU(g_cuda.p_hipSetDevice(prev_dev));
+            }
+            log(AIMDO_LOG_ERROR, "%s: hipSetDevice mismatch got=%d want=%d\n",
+                __func__, (int)verify_dev, (int)target_dev);
+            return false;
+        }
+        guard->active = true;
+        guard->switched = true;
+        guard->use_hip_device = true;
+        guard->target_device = target_dev;
+        guard->prev_hip_device = prev_dev;
+        return true;
+    }
+
+    log(AIMDO_LOG_ERROR,
+        "%s: current GPU context device=%d (res=%d) does not match requested device=%d\n",
+        __func__, (int)cur_dev, (int)get_res, (int)target_dev);
+    return false;
+}
+
+static inline void aimdo_device_ctx_leave(AimdoDeviceCtxGuard *guard) {
+    if (!guard || !guard->active) {
+        return;
+    }
+    if (guard->switched) {
+        if (guard->use_hip_device) {
+            if (guard->prev_hip_device >= 0 && g_cuda.p_hipSetDevice) {
+                CHECK_CU(g_cuda.p_hipSetDevice(guard->prev_hip_device));
+            }
+        } else {
+            if (g_cuda.p_cuCtxPopCurrent) {
+                CUcontext popped = NULL;
+                CHECK_CU(g_cuda.p_cuCtxPopCurrent(&popped));
+            }
+            if (guard->release_on_leave && g_cuda.p_cuDevicePrimaryCtxRelease) {
+                CHECK_CU(g_cuda.p_cuDevicePrimaryCtxRelease(guard->target_device));
+            }
+        }
+    }
+    memset(guard, 0, sizeof(*guard));
+}
+
+static inline void aimdo_device_ctx_release_cached(int device_id, CUcontext *cached_primary_ctx) {
+    if (!cached_primary_ctx || !*cached_primary_ctx) {
+        return;
+    }
+    CUdevice target_dev = (CUdevice)device_id;
+    if (cuDeviceGet) {
+        CHECK_CU(cuDeviceGet(&target_dev, device_id));
+    }
+    if (g_cuda.p_cuDevicePrimaryCtxRelease) {
+        CHECK_CU(g_cuda.p_cuDevicePrimaryCtxRelease(target_dev));
+    }
+    *cached_primary_ctx = NULL;
+}
+
 static inline CUresult three_stooges(CUdeviceptr vaddr, size_t size, int device,
                                      CUmemGenericAllocationHandle *handle) {
     CUmemGenericAllocationHandle h = 0;

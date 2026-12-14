@@ -10,6 +10,11 @@ typedef CUresult (CUDAAPI *PFN_cuGetProcAddress)(const char *symbol, void **pfn,
                                                  CUdriverProcAddressQueryResult *symbolStatus);
 typedef CUresult (CUDAAPI *PFN_cuGetErrorString)(CUresult error, const char **pStr);
 typedef CUresult (CUDAAPI *PFN_cuCtxGetDevice)(CUdevice *device);
+typedef CUresult (CUDAAPI *PFN_cuDevicePrimaryCtxRetain)(CUcontext *pctx, CUdevice dev);
+typedef CUresult (CUDAAPI *PFN_cuDevicePrimaryCtxRelease)(CUdevice dev);
+typedef CUresult (CUDAAPI *PFN_cuCtxPushCurrent)(CUcontext ctx);
+typedef CUresult (CUDAAPI *PFN_cuCtxPopCurrent)(CUcontext *pctx);
+typedef CUresult (CUDAAPI *PFN_hipSetDevice)(int deviceId);
 typedef CUresult (CUDAAPI *PFN_cuCtxSynchronize)(void);
 typedef CUresult (CUDAAPI *PFN_cuStreamSynchronize)(CUstream hStream);
 typedef CUresult (CUDAAPI *PFN_cuDeviceGet)(CUdevice *device, int ordinal);
@@ -59,6 +64,11 @@ typedef struct AimdoCudaDispatch {
     PFN_cuGetProcAddress p_cuGetProcAddress;
     PFN_cuGetErrorString p_cuGetErrorString;
     PFN_cuCtxGetDevice p_cuCtxGetDevice;
+    PFN_cuDevicePrimaryCtxRetain p_cuDevicePrimaryCtxRetain;
+    PFN_cuDevicePrimaryCtxRelease p_cuDevicePrimaryCtxRelease;
+    PFN_cuCtxPushCurrent p_cuCtxPushCurrent;
+    PFN_cuCtxPopCurrent p_cuCtxPopCurrent;
+    PFN_hipSetDevice p_hipSetDevice;
     PFN_cuCtxSynchronize p_cuCtxSynchronize;
     PFN_cuDeviceGet p_cuDeviceGet;
     PFN_cuDeviceGetAttribute p_cuDeviceGetAttribute;
