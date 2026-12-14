@@ -36,7 +36,9 @@ static const DispatchSymbol dispatch_symbols[] = {
      * following the current device stays correct.
      */
     { (void **)&g_cuda.p_cuCtxGetDevice, "hipGetDevice" },
+    { (void **)&g_cuda.p_hipSetDevice, "hipSetDevice" },
     { (void **)&g_cuda.p_cuCtxSynchronize, "hipDeviceSynchronize" },
+    { (void **)&g_cuda.p_cuStreamSynchronize, "hipStreamSynchronize" },
     { (void **)&g_cuda.p_cuDeviceGet, "hipDeviceGet" },
     { (void **)&g_cuda.p_cuDeviceGetAttribute, "hipDeviceGetAttribute" },
     { (void **)&g_cuda.p_cuDeviceTotalMem, "hipDeviceTotalMem" },

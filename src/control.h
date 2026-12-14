@@ -23,6 +23,8 @@ typedef struct HostbufFileReaderSlot {
     uint64_t offset;
     CUstream stream;
     CUevent event;
+    bool has_event;
+    bool quarantined;
 } HostbufFileReaderSlot;
 
 typedef struct AimdoContext {
@@ -51,6 +53,9 @@ typedef struct AimdoContext {
     void *_rogue_candidates;
     HostbufFileReaderSlot _hostbuf_file_reader_slots[HOSTBUF_FILE_READER_SLOTS];
     int _hostbuf_file_reader_active;
+    int _hostbuf_file_reader_cursor;
+    void *_hostbuf_file_reader_lock;
+    CUcontext _hostbuf_file_reader_primary_ctx;
 #if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
     VramBuffer *_va_pool;
     void *_va_pool_lock;
