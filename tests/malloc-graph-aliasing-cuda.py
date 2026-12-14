@@ -21,17 +21,19 @@ pointers = (live.data_ptr(), alias.data_ptr())
 del alias
 del live
 spanning = torch.empty(48 * M, dtype=torch.uint8, device="cuda")
+graph.pause()
 spanning[8 * M:16 * M].fill_(1)
 spanning[24 * M:32 * M].fill_(2)
 assert spanning[8 * M:16 * M].min().item() == 1
 assert spanning[24 * M:32 * M].min().item() == 2
+graph.resume()
 spanning_pointer = spanning.data_ptr()
 del spanning
-graph.pop()
+assert not graph.pop()
 
-assert graph.peak_used == 56 * M
-assert graph.virtual_bytes == 104 * M
-assert graph.physical_bytes == 56 * M
+assert graph.peak_used == 48 * M
+assert graph.virtual_bytes == 96 * M
+assert graph.physical_bytes == 48 * M
 
 graph.push()
 live = torch.empty(8 * M, dtype=torch.uint8, device="cuda")
@@ -44,7 +46,7 @@ del live
 spanning = torch.empty(48 * M, dtype=torch.uint8, device="cuda")
 assert spanning.data_ptr() == spanning_pointer
 del spanning
-graph.pop()
+assert not graph.pop()
 
 del graph
 gc.collect()
