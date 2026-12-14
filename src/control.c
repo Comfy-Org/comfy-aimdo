@@ -142,6 +142,8 @@ bool cuda_budget_deficit(const char **prevailing_deficit_method) {
         return deficit_sync_valid;
     }
 
+    uint64_t usage_before_poll = total_vram_usage;
+
 #if !defined(_WIN32) && !defined(_WIN64)
     if (integrated_device) {
         size_t mem_available = 0;
@@ -153,7 +155,7 @@ bool cuda_budget_deficit(const char **prevailing_deficit_method) {
         }
 
         control_timestamp_last_check = now;
-        total_vram_last_check = total_vram_usage;
+        total_vram_last_check = usage_before_poll;
         deficit_sync = (ssize_t)integrated_ram_headroom - (ssize_t)mem_available;
         deficit_sync_valid = true;
         *prevailing_deficit_method = "/proc/meminfo (integrated RAM)";
@@ -173,7 +175,7 @@ bool cuda_budget_deficit(const char **prevailing_deficit_method) {
         return false;
     }
     control_timestamp_last_check = now;
-    total_vram_last_check = total_vram_usage;
+    total_vram_last_check = usage_before_poll;
     deficit_sync = (ssize_t)VRAM_HEADROOM - (ssize_t)free_vram;
     deficit_sync_valid = true;
     log(DEBUG,
