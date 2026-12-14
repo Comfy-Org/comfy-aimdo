@@ -5,7 +5,6 @@
 #if !defined(_WIN32) && !defined(_WIN64)
 #define INTEGRATED_RAM_HEADROOM_MIN (2ULL * G)
 #define INTEGRATED_RAM_HEADROOM_MAX (8ULL * G)
-#define INTEGRATED_SIMPLE_ONLY_DEFICIT (-(ssize_t)(1ULL << 60))
 
 static size_t calculate_integrated_ram_headroom(size_t total_bytes) {
     size_t headroom = total_bytes / 16;
@@ -139,22 +138,24 @@ bool cuda_budget_deficit(const char **prevailing_deficit_method) {
     size_t total_vram = 0;
     bool used_nvml = false;
 
-    if (now - control_timestamp_last_check < 2000) {
-        return true;
+    if (control_timestamp_last_check && now - control_timestamp_last_check < 2000) {
+        return deficit_sync_valid;
     }
-    control_timestamp_last_check = now;
-    total_vram_last_check = total_vram_usage;
 
 #if !defined(_WIN32) && !defined(_WIN64)
     if (integrated_device) {
         size_t mem_available = 0;
 
         if (!read_mem_available_bytes(&mem_available)) {
-            deficit_sync = INTEGRATED_SIMPLE_ONLY_DEFICIT;
+            control_timestamp_last_check = now;
+            deficit_sync_valid = false;
             return false;
         }
 
+        control_timestamp_last_check = now;
+        total_vram_last_check = total_vram_usage;
         deficit_sync = (ssize_t)integrated_ram_headroom - (ssize_t)mem_available;
+        deficit_sync_valid = true;
         *prevailing_deficit_method = "/proc/meminfo (integrated RAM)";
         log(DEBUG,
             "%s: MemAvailable poll available=%zu MB headroom=%zu MB deficit_sync=%zd MB recorded=%zu MB\n",
@@ -171,7 +172,10 @@ bool cuda_budget_deficit(const char **prevailing_deficit_method) {
     if (!used_nvml && !CHECK_CU(cuMemGetInfo(&free_vram, &total_vram))) {
         return false;
     }
+    control_timestamp_last_check = now;
+    total_vram_last_check = total_vram_usage;
     deficit_sync = (ssize_t)VRAM_HEADROOM - (ssize_t)free_vram;
+    deficit_sync_valid = true;
     log(DEBUG,
         "%s: device memory poll free=%zu MB total=%zu MB deficit_sync=%zd MB recorded=%zu MB\n",
         __func__, free_vram / M, total_vram / M, deficit_sync / (ssize_t)M, total_vram_usage / M);
