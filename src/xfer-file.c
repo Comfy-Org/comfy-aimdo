@@ -2,7 +2,7 @@
 #include "thread-plat.h"
 #include "xfer-file.h"
 
-#define XFER_FILE_THREADS 8
+#define XFER_FILE_THREADS 16
 #define XFER_FILE_CHUNK_SIZE (2U * M)
 #define XFER_FILE_QUEUE_CAP 256
 
@@ -11,6 +11,7 @@ typedef struct XferFileWait {
     CondVar condvar;
     size_t pending;
     bool failed;
+    XferFileHandle handles[XFER_FILE_THREADS];
 } XferFileWait;
 
 typedef struct {
@@ -58,13 +59,14 @@ static bool xfer_file_task_pop(XferFileReader *reader, XferFileTask *task) {
 }
 
 static THREAD_FUNC xfer_file_worker(void *arg) {
+    size_t worker_id = (size_t)(uintptr_t)arg;
     XferFileTask task;
     bool ok;
 
-    (void)arg;
     while (xfer_file_task_pop(&g_xfer_file_reader, &task)) {
-        ok = task.write ? xfer_file_write_at(task.file_handle, task.offset, task.destination, task.size) :
-                          xfer_file_read_at(task.file_handle, task.offset, task.destination, task.size, task.mark_cold);
+        XferFileHandle handle = task.wait->handles[worker_id];
+        ok = task.write ? xfer_file_write_at(handle, task.offset, task.destination, task.size) :
+                          xfer_file_read_at(handle, task.offset, task.destination, task.size, task.mark_cold);
         mutex_lock(task.wait->mutex);
         task.wait->failed = !ok || task.wait->failed;
         if (--task.wait->pending == 0) {
@@ -77,16 +79,29 @@ static THREAD_FUNC xfer_file_worker(void *arg) {
 
 static bool xfer_file_transfer(XferFileHandle file_handle, uint64_t offset, void *destination,
                                size_t size, bool mark_cold, bool write) {
+    if (size <= XFER_FILE_CHUNK_SIZE) {
+        return write ? xfer_file_write_at(file_handle, offset, destination, size) :
+                       xfer_file_read_at(file_handle, offset, destination, size, mark_cold);
+    }
+
+    size_t num_tasks = (size + XFER_FILE_CHUNK_SIZE - 1) / XFER_FILE_CHUNK_SIZE;
     XferFileWait wait = {
         .mutex = mutex_create(),
         .condvar = condvar_create(),
-        .pending = (size + XFER_FILE_CHUNK_SIZE - 1) / XFER_FILE_CHUNK_SIZE,
+        .pending = num_tasks,
     };
     bool ok = false;
+
+    for (size_t i = 0; i < XFER_FILE_THREADS; i++) {
+        wait.handles[i] = file_handle;
+    }
 
     if (!wait.mutex || !wait.condvar) {
         log(AIMDO_LOG_ERROR, "%s: failed to allocate wait resources size=%zu\n", __func__, size);
         goto fail;
+    }
+    for (size_t i = 0; i < XFER_FILE_THREADS; i++) {
+        wait.handles[i] = xfer_file_dup_handle(file_handle, write);
     }
     for (size_t done = 0; done < size; done += XFER_FILE_CHUNK_SIZE) {
         XferFileTask task = {
@@ -120,6 +135,9 @@ static bool xfer_file_transfer(XferFileHandle file_handle, uint64_t offset, void
             __func__, (ull)file_handle, (ull)offset, size);
     }
 fail:
+    for (size_t i = 0; i < XFER_FILE_THREADS; i++) {
+        xfer_file_close_dup_handle(file_handle, wait.handles[i]);
+    }
     condvar_destroy(wait.condvar);
     mutex_destroy(wait.mutex);
     return ok;
@@ -137,6 +155,7 @@ bool xfer_file_write(XferFileHandle file_handle, uint64_t offset, void *source, 
 
 bool xfer_file_init(void) {
     memset(&g_xfer_file_reader, 0, sizeof(g_xfer_file_reader));
+    xfer_file_plat_init();
     g_xfer_file_reader.mutex = mutex_create();
     g_xfer_file_reader.has_items = condvar_create();
     g_xfer_file_reader.has_space = condvar_create();
@@ -145,7 +164,7 @@ bool xfer_file_init(void) {
         return false;
     }
     for (size_t i = 0; i < XFER_FILE_THREADS; i++) {
-        if (!thread_create(&g_xfer_file_reader.threads[i], xfer_file_worker, NULL)) {
+        if (!thread_create(&g_xfer_file_reader.threads[i], xfer_file_worker, (void *)(uintptr_t)i)) {
             xfer_file_cleanup();
             return false;
         }
@@ -172,4 +191,5 @@ void xfer_file_cleanup(void) {
     condvar_destroy(g_xfer_file_reader.has_items);
     mutex_destroy(g_xfer_file_reader.mutex);
     memset(&g_xfer_file_reader, 0, sizeof(g_xfer_file_reader));
+    xfer_file_plat_cleanup();
 }
