@@ -95,6 +95,7 @@ void *aimdo_find_loaded_module(const char *const *libraries, size_t library_coun
 #define cuEventDestroy              g_cuda.p_cuEventDestroy
 #define cuEventRecord               g_cuda.p_cuEventRecord
 #define cuEventSynchronize          g_cuda.p_cuEventSynchronize
+#define cuStreamIsCapturing         g_cuda.p_cuStreamIsCapturing
 #define cuDeviceGetLuid             g_cuda.p_cuDeviceGetLuid
 
 #define MAX(a, b) (((a) > (b)) ? (a) : (b))

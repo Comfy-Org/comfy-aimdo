@@ -121,9 +121,13 @@ typedef struct {
     bool assert_breaks;
     bool handoff_attempted;
     bool aborted;
+
+    void *deferred_next;
 } MallocGraph;
 
 static _Thread_local MallocGraph *active_graph;
+/* Completed graphs whose teardown is waiting for a stream capture on this thread to end. */
+static _Thread_local MallocGraph *deferred_teardown;
 
 static bool rogue_va(MallocGraph *g, size_t va);
 static bool rogue_phys(MallocGraph *g, size_t phys);
@@ -150,6 +154,35 @@ static bool graph_failed(MallocGraph *g) {
 
 bool malloc_graph_sync_paused(void) {
     return active_graph && active_graph->sync_paused;
+}
+
+/* A graph can be destroyed (MallocGraph.__del__) while another graph on this thread is being
+ * captured into a CUDA graph. Callers announce captures with malloc_graph_pause(sync=true);
+ * also ask CUDA about the active graph's stream, so a capture is seen even without it. */
+static bool capture_active(void) {
+    CUstreamCaptureStatus status = CU_STREAM_CAPTURE_STATUS_NONE;
+
+    if (malloc_graph_sync_paused()) {
+        return true;
+    }
+    if (!active_graph || !active_graph->stream) {
+        return false;
+    }
+    if (cuStreamIsCapturing(active_graph->stream, &status)) {
+        /* Unknown state: keep the pages until it can be answered. */
+        return true;
+    }
+    return status != CU_STREAM_CAPTURE_STATUS_NONE;
+}
+
+static void release_graph(MallocGraph *g);
+
+static void release_deferred_graphs(void) {
+    while (deferred_teardown && !capture_active()) {
+        MallocGraph *g = deferred_teardown;
+        deferred_teardown = g->deferred_next;
+        release_graph(g);
+    }
 }
 
 static void free_small_ranges(SmallRange *range) {
@@ -1087,6 +1120,7 @@ SHARED_EXPORT void *malloc_graph_create(void *devctx, CUstream stream, bool asse
         goto fail_small_address;
     }
     active_graph = g;
+    release_deferred_graphs();
     return g;
 
 fail_small_address:
@@ -1109,6 +1143,9 @@ SHARED_EXPORT bool malloc_graph_pause(void *handle, bool paused, bool sync) {
     g->paused = paused;
     if (sync) {
         g->sync_paused = paused;
+        if (!paused) {
+            release_deferred_graphs();
+        }
     }
     return true;
 }
@@ -1135,6 +1172,7 @@ SHARED_EXPORT bool malloc_graph_push(void *handle, const char *name) {
         }
         g->complete = false;
         active_graph = g;
+        release_deferred_graphs();
         return true;
     }
     if (g != active_graph) {
@@ -1274,9 +1312,20 @@ SHARED_EXPORT void malloc_graph_destroy(void *handle) {
         free(state);
     }
 
+    if (capture_active()) {
+        g->deferred_next = deferred_teardown;
+        deferred_teardown = g;
+        return;
+    }
+    release_graph(g);
+    release_deferred_graphs();
+}
+
+static void release_graph(MallocGraph *g) {
     /* Pages below may still be referenced by queued kernels or graph replays. Unmapping and
      * releasing them under in-flight work is undefined and, on WDDM, races the OS paging
-     * thread. One synchronize per graph teardown. */
+     * thread. One synchronize per graph teardown. Callers make sure no stream capture is
+     * active on this thread, as CUDA rejects the synchronize and invalidates the capture. */
     CHECK_CU(cuCtxSynchronize());
 
     for (size_t i = 0; i < g->va_count; i++) {
