@@ -143,7 +143,21 @@ fail:
  */
 
 /* FIXME: This should be 0 if sysmem fallback is disabled by the user */
+#if defined(__HIP_PLATFORM_AMD__)
+/* On AMD the budget is close to the whole card less other processes, but Windows
+ * starts moving allocations to shared memory when the card is about 80% full.
+ * Measured on a 32 GB card; scaling it with the capacity is an assumption.
+ */
+#define WDDM_BUDGET_HEADROOM MAX(512 * 1024 * 1024, (int64_t)(vram_capacity / 4))
+#else
 #define WDDM_BUDGET_HEADROOM (512 * 1024 * 1024)
+#endif
+
+/* A model load can allocate several GB per second, so a stale budget is
+ * overshot long before the next poll if this is in the order of seconds.
+ */
+#define WDDM_POLL_INTERVAL_MS 100
+
 #define CUDA_BUDGET_HEADROOM (192 * 1024 * 1024)
 #define NVML_BUDGET_HEADROOM (512 * 1024 * 1024)
 
@@ -157,7 +171,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
 
     uint64_t now = GET_TICK();
 
-    if (now - wddm_timestamp_last_check < 2000) {
+    if (now - wddm_timestamp_last_check < WDDM_POLL_INTERVAL_MS) {
         return true;
     }
     wddm_timestamp_last_check = now;
@@ -199,7 +213,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
         }
     }
 
-    deficit_sync = (ssize_t)(total_vram_usage + WDDM_BUDGET_HEADROOM) - (ssize_t)effective_budget;
+    deficit_sync = (ssize_t)total_vram_usage + (ssize_t)WDDM_BUDGET_HEADROOM - (ssize_t)effective_budget;
 
 #if defined(AIMDO_CUDA)
     used_nvml = nvml_device && aimdo_nvml_memory_info(nvml_device, &free_vram, &total_vram);
