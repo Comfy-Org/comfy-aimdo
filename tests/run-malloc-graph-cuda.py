@@ -29,6 +29,8 @@ TESTS = (
     "malloc-graph-long-run-cuda.py",
     "malloc-graph-multiple-graphs-cuda.py",
     "malloc-graph-destructor-cuda.py",
+    "malloc-graph-destroy-during-capture-cuda.py",
+    "malloc-graph-deinit-deferred-cuda.py",
     "malloc-graph-branch-reuse-cuda.py",
     "malloc-graph-nested-stats-cuda.py",
     "malloc-graph-variable-subgraph-replay-cuda.py",

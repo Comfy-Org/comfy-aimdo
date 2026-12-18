@@ -63,6 +63,7 @@ static const DispatchSymbol dispatch_symbols[] = {
     { (void **)&g_cuda.p_cuEventDestroy, "hipEventDestroy" },
     { (void **)&g_cuda.p_cuEventRecord, "hipEventRecord" },
     { (void **)&g_cuda.p_cuEventSynchronize, "hipEventSynchronize" },
+    { (void **)&g_cuda.p_cuStreamIsCapturing, "hipStreamIsCapturing" },
 };
 
 static const char *const hip_library_names[] = {
