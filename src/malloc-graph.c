@@ -123,11 +123,16 @@ typedef struct {
     bool aborted;
 
     void *deferred_next;
+    AimdoContext *devctx;
+    uint64_t generation;
 } MallocGraph;
 
 static _Thread_local MallocGraph *active_graph;
 /* Completed graphs whose teardown is waiting for a stream capture on this thread to end. */
 static _Thread_local MallocGraph *deferred_teardown;
+/* Advanced by malloc_graph_cleanup() when aimdo's device state is torn down. A graph from an
+ * older generation refers to freed state, so it is abandoned instead of released. */
+static uint64_t teardown_generation;
 
 static bool rogue_va(MallocGraph *g, size_t va);
 static bool rogue_phys(MallocGraph *g, size_t phys);
@@ -175,14 +180,45 @@ static bool capture_active(void) {
     return status != CU_STREAM_CAPTURE_STATUS_NONE;
 }
 
-static void release_graph(MallocGraph *g);
+static bool release_graph(MallocGraph *g);
 
+static void defer_graph(MallocGraph *g) {
+    g->deferred_next = deferred_teardown;
+    deferred_teardown = g;
+}
+
+/* A queued graph that still cannot be released (its device is not current, or the synchronize
+ * failed) stays queued for the next attempt. */
 static void release_deferred_graphs(void) {
-    while (deferred_teardown && !capture_active()) {
-        MallocGraph *g = deferred_teardown;
-        deferred_teardown = g->deferred_next;
-        release_graph(g);
+    MallocGraph *pending = deferred_teardown;
+
+    if (!pending || capture_active()) {
+        return;
     }
+    deferred_teardown = NULL;
+    while (pending) {
+        MallocGraph *g = pending;
+        pending = g->deferred_next;
+        if (g->generation != teardown_generation) {
+            log(WARNING, "%s: abandoning a graph queued before aimdo was reinitialized\n", __func__);
+            continue;
+        }
+        if (!release_graph(g)) {
+            defer_graph(g);
+        }
+    }
+}
+
+/* aimdo is about to free its device state (control.deinit). Release what this thread has queued
+ * while that state still exists. Whatever cannot be released now is abandoned, as is any graph
+ * still queued on another thread, so nothing is later released against freed state. */
+void malloc_graph_cleanup(void) {
+    release_deferred_graphs();
+    if (deferred_teardown) {
+        log(WARNING, "%s: abandoning graphs whose teardown could not complete\n", __func__);
+        deferred_teardown = NULL;
+    }
+    teardown_generation++;
 }
 
 static void free_small_ranges(SmallRange *range) {
@@ -1102,6 +1138,8 @@ SHARED_EXPORT void *malloc_graph_create(void *devctx, CUstream stream, bool asse
     set_devctx(devctx);
     g->stream = stream;
     g->device = g_devctx->_device_id;
+    g->devctx = g_devctx;
+    g->generation = teardown_generation;
     g->owner_thread = &active_graph;
     g->assert_breaks = assert_breaks;
 
@@ -1301,6 +1339,10 @@ SHARED_EXPORT void malloc_graph_destroy(void *handle) {
     if (!g || g->owner_thread != &active_graph) {
         return;
     }
+    if (g->generation != teardown_generation) {
+        log(WARNING, "%s: graph outlived aimdo's device state, abandoning it\n", __func__);
+        return;
+    }
 
     if (g->state && !abort_graph(g)) {
         return;
@@ -1312,22 +1354,29 @@ SHARED_EXPORT void malloc_graph_destroy(void *handle) {
         free(state);
     }
 
-    if (capture_active()) {
-        g->deferred_next = deferred_teardown;
-        deferred_teardown = g;
+    if (capture_active() || !release_graph(g)) {
+        defer_graph(g);
         return;
     }
-    release_graph(g);
     release_deferred_graphs();
 }
 
-static void release_graph(MallocGraph *g) {
+static bool release_graph(MallocGraph *g) {
+    AimdoContext *previous = g_devctx;
+    CUdevice current;
+
     /* Pages below may still be referenced by queued kernels or graph replays. Unmapping and
      * releasing them under in-flight work is undefined and, on WDDM, races the OS paging
-     * thread. One synchronize per graph teardown. Callers make sure no stream capture is
-     * active on this thread, as CUDA rejects the synchronize and invalidates the capture. */
-    CHECK_CU(cuCtxSynchronize());
+     * thread. One synchronize per graph teardown, and it must cover the graph's own device.
+     * Callers make sure no stream capture is active on this thread, as CUDA rejects the
+     * synchronize and invalidates the capture. If the synchronize cannot be done, the pages
+     * are kept and the caller queues the graph again. */
+    if (!CHECK_CU(cuCtxGetDevice(&current)) || (int)current != g->device ||
+        !CHECK_CU(cuCtxSynchronize())) {
+        return false;
+    }
 
+    set_devctx(g->devctx);
     for (size_t i = 0; i < g->va_count; i++) {
         physical_page_unref(g->mapped_pages[i]);
     }
@@ -1343,10 +1392,12 @@ static void release_graph(MallocGraph *g) {
 
     virtual_range_unref(g->base);
     virtual_range_unref(g->small_base);
+    set_devctx(previous);
     free_small_ranges(g->root.small_snapshot);
     free_small_ranges(g->small_ranges);
     free_small_ranges(g->small_unusable);
     free(g->root.snapshot);
     free_events(g->root.next, g->root.next_count);
     free(g);
+    return true;
 }
