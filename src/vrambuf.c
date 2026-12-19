@@ -159,6 +159,9 @@ bool vrambuf_destroy(void *arg) {
         return false;
     }
 
+    /* Queued work may still touch the buffer when it is dropped. */
+    CHECK_CU(cuCtxSynchronize());
+
     if (buf->allocated > 0) {
         CHECK_CU(cuMemUnmap(buf->base_ptr, buf->allocated));
         unmap_workaround(buf->base_ptr, buf->allocated);

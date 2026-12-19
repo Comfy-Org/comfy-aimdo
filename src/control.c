@@ -3,9 +3,28 @@
 #include "xfer-file.h"
 
 #if !defined(_WIN32) && !defined(_WIN64)
+#include <errno.h>
+#include <sys/resource.h>
+
 #define INTEGRATED_RAM_HEADROOM_MIN (2ULL * G)
 #define INTEGRATED_RAM_HEADROOM_MAX (8ULL * G)
 #define INTEGRATED_SIMPLE_ONLY_DEFICIT (-(ssize_t)(1ULL << 60))
+
+/* Every ROCm VMM physical allocation holds a dmabuf file descriptor, so the
+ * default soft limit runs out while VRAM is still available. Raise it to the
+ * hard limit once at startup.
+ */
+static void raise_open_file_limit(void) {
+    struct rlimit limit;
+
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur >= limit.rlim_max) {
+        return;
+    }
+    limit.rlim_cur = limit.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &limit) != 0) {
+        log(WARNING, "comfy-aimdo could not raise RLIMIT_NOFILE (errno=%d)\n", errno);
+    }
+}
 
 static size_t calculate_integrated_ram_headroom(size_t total_bytes) {
     size_t headroom = total_bytes / 16;
@@ -110,6 +129,9 @@ bool set_devctx_for_current_cuda_device(void) {
 SHARED_EXPORT
 bool plat_init() {
     log_reset_shots();
+#if !defined(_WIN32) && !defined(_WIN64)
+    raise_open_file_limit();
+#endif
     if (!aimdo_cuda_runtime_init()) {
         return false;
     }
