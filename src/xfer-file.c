@@ -90,20 +90,25 @@ static bool xfer_file_transfer(XferFileHandle file_handle, uint64_t offset, void
     }
 
     size_t num_tasks = (size + XFER_FILE_CHUNK_SIZE - 1) / XFER_FILE_CHUNK_SIZE;
+    XferFileHandle transfer_handle = file_handle;
+    bool overlapped = false;
+    transfer_handle = xfer_file_dup_handle(file_handle, write, &overlapped);
+#if defined(_WIN32) || defined(_WIN64)
+    if (write && transfer_handle == file_handle) {
+        return xfer_file_write_at(file_handle, offset, destination, size, overlapped);
+    }
+#endif
     XferFileWait wait = {
         .mutex = mutex_create(),
         .condvar = condvar_create(),
         .pending = num_tasks,
     };
     bool ok = false;
-    XferFileHandle transfer_handle = file_handle;
 
     if (!wait.mutex || !wait.condvar) {
         log(AIMDO_LOG_ERROR, "%s: failed to allocate wait resources size=%zu\n", __func__, size);
-        goto fail;
+        goto cleanup;
     }
-    transfer_handle = xfer_file_dup_handle(file_handle, write);
-    bool overlapped = transfer_handle != file_handle;
     for (size_t done = 0; done < size; done += XFER_FILE_CHUNK_SIZE) {
         XferFileTask task = {
             .file_handle = transfer_handle,
@@ -136,7 +141,7 @@ static bool xfer_file_transfer(XferFileHandle file_handle, uint64_t offset, void
         log(AIMDO_LOG_ERROR, "%s: worker failed handle=0x%llx offset=%llu size=%zu\n",
             __func__, (ull)file_handle, (ull)offset, size);
     }
-fail:
+cleanup:
     xfer_file_close_dup_handle(file_handle, transfer_handle);
     condvar_destroy(wait.condvar);
     mutex_destroy(wait.mutex);

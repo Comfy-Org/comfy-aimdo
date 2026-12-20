@@ -50,8 +50,9 @@ bool xfer_file_write_at(XferFileHandle file_handle, uint64_t offset, void *sourc
     return xfer_file_transfer_at(file_handle, offset, source, size, false, true);
 }
 
-XferFileHandle xfer_file_dup_handle(XferFileHandle file_handle, bool write) {
+XferFileHandle xfer_file_dup_handle(XferFileHandle file_handle, bool write, bool *overlapped) {
     (void)write;
+    *overlapped = false;
     return file_handle;
 }
 

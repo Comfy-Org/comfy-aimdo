@@ -2,8 +2,21 @@
 #include "xfer-file.h"
 
 #include <windows.h>
+#include <winternl.h>
+
+enum {
+    /* FileInformationClass values from the Windows FILE_INFORMATION_CLASS enum. */
+    XFER_FILE_ACCESS_INFORMATION = 8,
+    XFER_FILE_MODE_INFORMATION = 16,
+    /* FILE_MODE_INFORMATION flags from the Windows file mode definitions. */
+    XFER_FILE_MODE_SYNCHRONOUS_IO_ALERT = 0x10,
+    XFER_FILE_MODE_SYNCHRONOUS_IO_NONALERT = 0x20,
+};
+
+typedef NTSTATUS (NTAPI *NtQueryInformationFileFn)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
 
 static DWORD g_io_event_fls = FLS_OUT_OF_INDEXES;
+static NtQueryInformationFileFn g_query_information_file;
 
 static VOID WINAPI xfer_file_fls_cleanup(PVOID data) {
     if (data) {
@@ -12,6 +25,13 @@ static VOID WINAPI xfer_file_fls_cleanup(PVOID data) {
 }
 
 void xfer_file_plat_init(void) {
+    if (!g_query_information_file) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+
+        if (ntdll) {
+            g_query_information_file = (NtQueryInformationFileFn)GetProcAddress(ntdll, "NtQueryInformationFile");
+        }
+    }
     if (g_io_event_fls == FLS_OUT_OF_INDEXES) {
         g_io_event_fls = FlsAlloc(xfer_file_fls_cleanup);
     }
@@ -54,23 +74,54 @@ static HANDLE xfer_file_acquire_event(bool *owned) {
     return event;
 }
 
+static bool xfer_file_query_information(HANDLE handle, ULONG information_class, void *information,
+                                        ULONG information_size) {
+    IO_STATUS_BLOCK status_block = { 0 };
+    NTSTATUS status;
+
+    if (!g_query_information_file) {
+        return false;
+    }
+    status = g_query_information_file(handle, &status_block, information, information_size, information_class);
+    return status == 0 && status_block.Information == information_size;
+}
+
 /* Windows serializes concurrent ReadFile/WriteFile calls on a synchronous HANDLE
  * inside the file-object lock. A separate overlapped handle lets workers use
  * independent offsets without that lock.
  */
-XferFileHandle xfer_file_dup_handle(XferFileHandle file_handle, bool write) {
+XferFileHandle xfer_file_dup_handle(XferFileHandle file_handle, bool write, bool *overlapped) {
     HANDLE orig = (HANDLE)(uintptr_t)file_handle;
-    DWORD access = write ? GENERIC_WRITE : GENERIC_READ;
-    DWORD flags = FILE_FLAG_OVERLAPPED;
-    HANDLE reopened = ReOpenFile(orig, access,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, flags);
+    DWORD access = write ? FILE_WRITE_DATA : FILE_READ_DATA;
+    ACCESS_MASK original_access;
+    FILE_STANDARD_INFO standard_info;
+    ULONG mode;
+    HANDLE reopened;
+
+    *overlapped = false;
+    if (GetFileType(orig) != FILE_TYPE_DISK) {
+        return file_handle;
+    }
+    if (!xfer_file_query_information(orig, XFER_FILE_MODE_INFORMATION, &mode, sizeof(mode))) {
+        return file_handle;
+    }
+    *overlapped = !(mode & (XFER_FILE_MODE_SYNCHRONOUS_IO_ALERT | XFER_FILE_MODE_SYNCHRONOUS_IO_NONALERT));
+    if (mode != XFER_FILE_MODE_SYNCHRONOUS_IO_NONALERT ||
+        !GetFileInformationByHandleEx(orig, FileStandardInfo, &standard_info, sizeof(standard_info)) ||
+        standard_info.Directory || standard_info.DeletePending ||
+        !xfer_file_query_information(orig, XFER_FILE_ACCESS_INFORMATION,
+                                     &original_access, sizeof(original_access)) ||
+        !(original_access & access) || (original_access & DELETE)) {
+        return file_handle;
+    }
+    reopened = ReOpenFile(orig, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          FILE_FLAG_OVERLAPPED);
     if (reopened == INVALID_HANDLE_VALUE) {
-        reopened = ReOpenFile(orig, access, FILE_SHARE_READ | FILE_SHARE_WRITE, flags);
+        *overlapped = false;
+        return file_handle;
     }
-    if (reopened == INVALID_HANDLE_VALUE && !write) {
-        reopened = ReOpenFile(orig, access, FILE_SHARE_READ, flags);
-    }
-    return reopened != INVALID_HANDLE_VALUE ? (XferFileHandle)(uintptr_t)reopened : file_handle;
+    *overlapped = true;
+    return (XferFileHandle)(uintptr_t)reopened;
 }
 
 void xfer_file_close_dup_handle(XferFileHandle orig, XferFileHandle dup) {

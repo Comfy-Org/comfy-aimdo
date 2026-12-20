@@ -17,7 +17,7 @@ bool xfer_file_read_at(XferFileHandle file_handle, uint64_t offset, void *destin
                        size_t size, bool mark_cold, bool overlapped);
 bool xfer_file_write_at(XferFileHandle file_handle, uint64_t offset, void *source,
                         size_t size, bool overlapped);
-XferFileHandle xfer_file_dup_handle(XferFileHandle file_handle, bool write);
+XferFileHandle xfer_file_dup_handle(XferFileHandle file_handle, bool write, bool *overlapped);
 void xfer_file_close_dup_handle(XferFileHandle orig, XferFileHandle dup);
 void xfer_file_plat_init(void);
 void xfer_file_plat_cleanup(void);
