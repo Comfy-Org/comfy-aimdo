@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define XFER_FILE_CHUNK_SIZE (2U * 1024 * 1024)
+
 typedef uint64_t XferFileHandle;
 
 bool xfer_file_init(void);

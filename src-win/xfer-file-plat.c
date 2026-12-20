@@ -150,8 +150,7 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, XferFileHandle ori
     while (done < size) {
         DWORD got = 0;
         bool overlapped_error = false;
-        DWORD requested = (DWORD)MIN((uint64_t)0x7ffff000,
-                                     (uint64_t)(size - done));
+        DWORD requested = (DWORD)MIN((size_t)XFER_FILE_CHUNK_SIZE, size - done);
         OVERLAPPED overlapped = {
             .Offset = (DWORD)((offset + done) & 0xffffffffu),
             .OffsetHigh = (DWORD)((offset + done) >> 32),

@@ -7,7 +7,6 @@
 #else
 #define XFER_FILE_THREADS 8
 #endif
-#define XFER_FILE_CHUNK_SIZE (2U * M)
 #define XFER_FILE_QUEUE_CAP 256
 
 typedef struct XferFileWait {
