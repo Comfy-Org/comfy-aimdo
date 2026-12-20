@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #define XFER_FILE_CHUNK_SIZE (2U * 1024 * 1024)
+#define XFER_FILE_APPEND_OFFSET UINT64_MAX
 
 typedef uint64_t XferFileHandle;
 

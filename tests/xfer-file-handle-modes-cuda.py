@@ -12,8 +12,9 @@ import torch
 assert aimdo.init()
 try:
     torch.cuda.init()
-    assert aimdo.init_device(torch.cuda.current_device())
-    from comfy_aimdo.host_buffer import write_host_to_file
+    device = torch.cuda.current_device()
+    assert aimdo.init_device(device)
+    from comfy_aimdo.host_buffer import write_device_to_file, write_host_to_file
 
     def assert_write_fails(file, offset, size, pointer, message):
         try:
@@ -44,6 +45,37 @@ try:
         assert len(actual) == offset + chunk + 1
 
         if os.name == "nt":
+            append_offset = (1 << 64) - 1
+            path.write_bytes(prefix)
+            with path.open("r+b", buffering=0) as file:
+                write_host_to_file(file, append_offset, chunk + 1, ctypes.addressof(payload))
+            assert path.read_bytes() == prefix + payload.raw[:chunk + 1]
+
+            with tempfile.TemporaryFile("w+b", buffering=0) as file:
+                file.write(prefix)
+                write_host_to_file(file, append_offset, chunk + 1, ctypes.addressof(payload))
+                file.seek(0)
+                assert file.read() == prefix + payload.raw[:chunk + 1]
+
+            device_size = 64 * 1024 * 1024 + 1
+            source = torch.empty(device_size, dtype=torch.uint8, device=f"cuda:{device}")
+            for index, start in enumerate(range(0, device_size, chunk)):
+                end = min(start + chunk, device_size)
+                source[start:end].fill_(0x40 + index)
+            stream = torch.cuda.current_stream(device).cuda_stream
+            path.write_bytes(prefix)
+            with path.open("r+b", buffering=0) as file:
+                write_device_to_file(file, append_offset, device_size, stream,
+                                     source.data_ptr(), device)
+            torch.cuda.synchronize(device)
+            actual = path.read_bytes()
+            assert actual[:len(prefix)] == prefix
+            assert len(actual) == len(prefix) + device_size
+            appended = memoryview(actual)[len(prefix):]
+            for index, start in enumerate(range(0, device_size, chunk)):
+                end = min(start + chunk, device_size)
+                assert appended[start:end] == bytes([0x40 + index]) * (end - start)
+
             lock_offset = chunk - 1
             lock_length = 2
             path.write_bytes(prefix)

@@ -150,10 +150,12 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, XferFileHandle ori
     while (done < size) {
         DWORD got = 0;
         bool overlapped_error = false;
+        uint64_t request_offset = write && offset == XFER_FILE_APPEND_OFFSET ?
+                                 XFER_FILE_APPEND_OFFSET : offset + done;
         DWORD requested = (DWORD)MIN((size_t)XFER_FILE_CHUNK_SIZE, size - done);
         OVERLAPPED overlapped = {
-            .Offset = (DWORD)((offset + done) & 0xffffffffu),
-            .OffsetHigh = (DWORD)((offset + done) >> 32),
+            .Offset = (DWORD)(request_offset & 0xffffffffu),
+            .OffsetHigh = (DWORD)(request_offset >> 32),
             .hEvent = event,
         };
 
@@ -178,13 +180,13 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, XferFileHandle ori
             }
             log(AIMDO_LOG_ERROR, "%s: %s failed error=%lu handle=%p offset=%llu size=%lu\n",
                 __func__, overlapped_error ? "GetOverlappedResult" : (write ? "WriteFile" : "ReadFile"),
-                err, (void *)handle, (ull)(offset + done), requested);
+                err, (void *)handle, (ull)request_offset, requested);
             result = false;
             break;
         }
         if (got == 0) {
             log(AIMDO_LOG_ERROR, "%s: zero-byte transfer handle=%p offset=%llu size=%lu\n",
-                __func__, (void *)handle, (ull)(offset + done), requested);
+                __func__, (void *)handle, (ull)request_offset, requested);
             result = false;
             break;
         }

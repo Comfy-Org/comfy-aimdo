@@ -96,8 +96,11 @@ static bool xfer_file_transfer(XferFileHandle file_handle, uint64_t offset, void
     bool overlapped = false;
     transfer_handle = xfer_file_dup_handle(file_handle, write, &overlapped);
 #if defined(_WIN32) || defined(_WIN64)
-    if (write && transfer_handle == file_handle) {
-        return xfer_file_write_at(file_handle, file_handle, offset, destination, size, overlapped);
+    if (write && (transfer_handle == file_handle || offset == XFER_FILE_APPEND_OFFSET)) {
+        bool ok = xfer_file_write_at(transfer_handle, file_handle, offset, destination, size, overlapped);
+
+        xfer_file_close_dup_handle(file_handle, transfer_handle);
+        return ok;
     }
 #endif
     XferFileWait wait = {
