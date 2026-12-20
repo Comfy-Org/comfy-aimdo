@@ -19,6 +19,7 @@ typedef struct XferFileWait {
 
 typedef struct {
     XferFileHandle file_handle;
+    XferFileHandle original_file_handle;
     uint64_t offset;
     uint8_t *destination;
     size_t size;
@@ -68,9 +69,11 @@ static THREAD_FUNC xfer_file_worker(void *arg) {
     bool ok;
 
     while (xfer_file_task_pop(&g_xfer_file_reader, &task)) {
-        ok = task.write ? xfer_file_write_at(task.file_handle, task.offset, task.destination,
+        ok = task.write ? xfer_file_write_at(task.file_handle, task.original_file_handle,
+                                              task.offset, task.destination,
                                              task.size, task.overlapped) :
-                          xfer_file_read_at(task.file_handle, task.offset, task.destination,
+                          xfer_file_read_at(task.file_handle, task.original_file_handle,
+                                            task.offset, task.destination,
                                             task.size, task.mark_cold, task.overlapped);
         mutex_lock(task.wait->mutex);
         task.wait->failed = !ok || task.wait->failed;
@@ -85,17 +88,17 @@ static THREAD_FUNC xfer_file_worker(void *arg) {
 static bool xfer_file_transfer(XferFileHandle file_handle, uint64_t offset, void *destination,
                                size_t size, bool mark_cold, bool write) {
     if (size <= XFER_FILE_CHUNK_SIZE) {
-        return write ? xfer_file_write_at(file_handle, offset, destination, size, false) :
-                       xfer_file_read_at(file_handle, offset, destination, size, mark_cold, false);
+        return write ? xfer_file_write_at(file_handle, file_handle, offset, destination, size, false) :
+                       xfer_file_read_at(file_handle, file_handle, offset, destination, size, mark_cold, false);
     }
 
     size_t num_tasks = (size + XFER_FILE_CHUNK_SIZE - 1) / XFER_FILE_CHUNK_SIZE;
-    XferFileHandle transfer_handle = file_handle;
+    XferFileHandle transfer_handle;
     bool overlapped = false;
     transfer_handle = xfer_file_dup_handle(file_handle, write, &overlapped);
 #if defined(_WIN32) || defined(_WIN64)
     if (write && transfer_handle == file_handle) {
-        return xfer_file_write_at(file_handle, offset, destination, size, overlapped);
+        return xfer_file_write_at(file_handle, file_handle, offset, destination, size, overlapped);
     }
 #endif
     XferFileWait wait = {
@@ -112,6 +115,7 @@ static bool xfer_file_transfer(XferFileHandle file_handle, uint64_t offset, void
     for (size_t done = 0; done < size; done += XFER_FILE_CHUNK_SIZE) {
         XferFileTask task = {
             .file_handle = transfer_handle,
+            .original_file_handle = file_handle,
             .offset = offset + done,
             .destination = (uint8_t *)destination + done,
             .size = MIN(XFER_FILE_CHUNK_SIZE, size - done),

@@ -38,14 +38,16 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, v
     return true;
 }
 
-bool xfer_file_read_at(XferFileHandle file_handle, uint64_t offset, void *destination,
-                       size_t size, bool mark_cold, bool overlapped) {
+bool xfer_file_read_at(XferFileHandle file_handle, XferFileHandle original_file_handle,
+                       uint64_t offset, void *destination, size_t size, bool mark_cold, bool overlapped) {
+    (void)original_file_handle;
     (void)overlapped;
     return xfer_file_transfer_at(file_handle, offset, destination, size, mark_cold, false);
 }
 
-bool xfer_file_write_at(XferFileHandle file_handle, uint64_t offset, void *source, size_t size,
-                        bool overlapped) {
+bool xfer_file_write_at(XferFileHandle file_handle, XferFileHandle original_file_handle,
+                        uint64_t offset, void *source, size_t size, bool overlapped) {
+    (void)original_file_handle;
     (void)overlapped;
     return xfer_file_transfer_at(file_handle, offset, source, size, false, true);
 }

@@ -130,9 +130,10 @@ void xfer_file_close_dup_handle(XferFileHandle orig, XferFileHandle dup) {
     }
 }
 
-static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, void *buffer,
-                                  size_t size, bool write, bool async_handle) {
+static bool xfer_file_transfer_at(XferFileHandle file_handle, XferFileHandle original_file_handle,
+                                  uint64_t offset, void *buffer, size_t size, bool write, bool async_handle) {
     HANDLE handle = (HANDLE)(uintptr_t)file_handle;
+    HANDLE original = (HANDLE)(uintptr_t)original_file_handle;
     bool owned_event = false;
     HANDLE event = xfer_file_acquire_event(&owned_event);
     size_t done = 0;
@@ -148,6 +149,7 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, v
 
     while (done < size) {
         DWORD got = 0;
+        bool overlapped_error = false;
         DWORD requested = (DWORD)MIN((uint64_t)0x7ffff000,
                                      (uint64_t)(size - done));
         OVERLAPPED overlapped = {
@@ -160,21 +162,24 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, v
                                     async_handle ? NULL : &got, &overlapped) :
                           ReadFile(handle, (char *)buffer + done, requested,
                                    async_handle ? NULL : &got, &overlapped);
-        if (!ok) {
-            DWORD err = GetLastError();
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
 
-            if (err != ERROR_IO_PENDING) {
-                log(AIMDO_LOG_ERROR, "%s: %s failed error=%lu handle=%p offset=%llu size=%lu\n",
-                    __func__, write ? "WriteFile" : "ReadFile", err, (void *)handle, (ull)(offset + done), requested);
-                result = false;
-                break;
+        if (err == ERROR_IO_PENDING || (ok && async_handle)) {
+            ok = GetOverlappedResult(handle, &overlapped, &got, !ok);
+            if (!ok) {
+                overlapped_error = true;
+                err = GetLastError();
             }
         }
-        if ((!ok || async_handle) && !GetOverlappedResult(handle, &overlapped, &got, !ok)) {
-            DWORD err = GetLastError();
-
-            log(AIMDO_LOG_ERROR, "%s: GetOverlappedResult failed error=%lu handle=%p offset=%llu size=%lu\n",
-                __func__, err, (void *)handle, (ull)(offset + done), requested);
+        if (!ok) {
+            if (err == ERROR_LOCK_VIOLATION && handle != original) {
+                handle = original;
+                async_handle = false;
+                continue;
+            }
+            log(AIMDO_LOG_ERROR, "%s: %s failed error=%lu handle=%p offset=%llu size=%lu\n",
+                __func__, overlapped_error ? "GetOverlappedResult" : (write ? "WriteFile" : "ReadFile"),
+                err, (void *)handle, (ull)(offset + done), requested);
             result = false;
             break;
         }
@@ -193,13 +198,15 @@ static bool xfer_file_transfer_at(XferFileHandle file_handle, uint64_t offset, v
     return result;
 }
 
-bool xfer_file_read_at(XferFileHandle file_handle, uint64_t offset, void *destination,
-                       size_t size, bool mark_cold, bool overlapped) {
+bool xfer_file_read_at(XferFileHandle file_handle, XferFileHandle original_file_handle,
+                       uint64_t offset, void *destination, size_t size, bool mark_cold, bool overlapped) {
     (void)mark_cold;
-    return xfer_file_transfer_at(file_handle, offset, destination, size, false, overlapped);
+    return xfer_file_transfer_at(file_handle, original_file_handle, offset, destination,
+                                 size, false, overlapped);
 }
 
-bool xfer_file_write_at(XferFileHandle file_handle, uint64_t offset, void *source, size_t size,
-                        bool overlapped) {
-    return xfer_file_transfer_at(file_handle, offset, source, size, true, overlapped);
+bool xfer_file_write_at(XferFileHandle file_handle, XferFileHandle original_file_handle,
+                        uint64_t offset, void *source, size_t size, bool overlapped) {
+    return xfer_file_transfer_at(file_handle, original_file_handle, offset, source,
+                                 size, true, overlapped);
 }
