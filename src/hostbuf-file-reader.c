@@ -107,7 +107,13 @@ static bool hostbuf_file_transfer(int device, uint64_t file_handle, uint64_t fil
             }
         }
 
+#if defined(_WIN32) || defined(_WIN64)
+        if (!(write && file_offset == XFER_FILE_APPEND_OFFSET)) {
+            file_offset += chunk;
+        }
+#else
         file_offset += chunk;
+#endif
         device_ptr += chunk;
         size -= chunk;
     }
