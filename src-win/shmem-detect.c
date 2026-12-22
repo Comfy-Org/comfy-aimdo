@@ -6,6 +6,50 @@
 #include "dxcore_c.h"
 
 #if defined(__HIP_PLATFORM_AMD__)
+#include <winternl.h>
+#include <d3dkmthk.h>
+#pragma comment(lib, "gdi32.lib")
+
+static LUID g_adapter_luid;
+static bool g_adapter_luid_valid;
+
+/* Dedicated memory in use on the adapter by all processes: the figure Task Manager
+ * and the "GPU Adapter Memory \ Dedicated Usage" performance counter show.
+ */
+static bool adapter_dedicated_usage(uint64_t *bytes)
+{
+    D3DKMT_QUERYSTATISTICS qs = {0};
+    ULONG nr_segments, i;
+    uint64_t total = 0;
+
+    if (!g_adapter_luid_valid) {
+        return false;
+    }
+    qs.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
+    qs.AdapterLuid = g_adapter_luid;
+    if (D3DKMTQueryStatistics(&qs) < 0) {
+        return false;
+    }
+    nr_segments = qs.QueryResult.AdapterInformation.NbSegments;
+
+    for (i = 0; i < nr_segments; i++) {
+        memset(&qs, 0, sizeof(qs));
+        qs.Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
+        qs.AdapterLuid = g_adapter_luid;
+        qs.QuerySegment.SegmentId = i;
+        if (D3DKMTQueryStatistics(&qs) < 0) {
+            return false;
+        }
+        if (!qs.QueryResult.SegmentInformation.Aperture) {
+            total += qs.QueryResult.SegmentInformation.BytesResident;
+        }
+    }
+    *bytes = total;
+    return true;
+}
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
 typedef union {
     struct {
         char name[256];
@@ -47,6 +91,8 @@ bool aimdo_wddm_init(CUdevice dev)
         goto fail;
     }
     memcpy(&cuda_luid, hip_props.luid, sizeof(cuda_luid));
+    g_adapter_luid = cuda_luid;
+    g_adapter_luid_valid = true;
 #else
     unsigned int node_mask;
     if (!CHECK_CU(cuDeviceGetLuid((char *)&cuda_luid, &node_mask, dev))) {
@@ -168,6 +214,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
     size_t free_vram = 0, total_vram = 0;
     bool budget_queried = false;
     bool used_nvml = false;
+    uint64_t process_usage = 0;
 
     uint64_t now = GET_TICK();
 
@@ -188,6 +235,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
             effective_budget = budget.budget;
             *prevailing_deficit_method = "DXCore budget";
             budget_queried = true;
+            process_usage = budget.currentUsage;
             log(DEBUG,
                 "%s: DXCore budget=%zu MB usage=%zu MB reservation=%zu MB available=%zu MB\n",
                 __func__, (size_t)(budget.budget / M), (size_t)(budget.currentUsage / M),
@@ -214,6 +262,21 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
     }
 
     deficit_sync = (ssize_t)total_vram_usage + (ssize_t)WDDM_BUDGET_HEADROOM - (ssize_t)effective_budget;
+
+#if defined(__HIP_PLATFORM_AMD__)
+    {
+        /* Neither the budget nor hipMemGetInfo below accounts for what other
+         * processes hold on the card, so count it here.
+         */
+        uint64_t adapter_usage = 0;
+
+        if (process_usage && adapter_dedicated_usage(&adapter_usage) && adapter_usage > process_usage) {
+            deficit_sync += (ssize_t)(adapter_usage - process_usage);
+            log(DEBUG, "%s: adapter usage=%zu MB other processes=%zu MB\n", __func__,
+                (size_t)(adapter_usage / M), (size_t)((adapter_usage - process_usage) / M));
+        }
+    }
+#endif
 
 #if defined(AIMDO_CUDA)
     used_nvml = nvml_device && aimdo_nvml_memory_info(nvml_device, &free_vram, &total_vram);
