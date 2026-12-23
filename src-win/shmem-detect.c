@@ -10,9 +10,6 @@
 #include <d3dkmthk.h>
 #pragma comment(lib, "gdi32.lib")
 
-static LUID g_adapter_luid;
-static bool g_adapter_luid_valid;
-
 /* Dedicated memory in use on the adapter by all processes: the figure Task Manager
  * and the "GPU Adapter Memory \ Dedicated Usage" performance counter show.
  */
@@ -21,12 +18,14 @@ static bool adapter_dedicated_usage(uint64_t *bytes)
     D3DKMT_QUERYSTATISTICS qs = {0};
     ULONG nr_segments, i;
     uint64_t total = 0;
+    LUID luid;
 
-    if (!g_adapter_luid_valid) {
+    if (!adapter_luid_valid) {
         return false;
     }
+    memcpy(&luid, &adapter_luid, sizeof(luid));
     qs.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
-    qs.AdapterLuid = g_adapter_luid;
+    qs.AdapterLuid = luid;
     if (D3DKMTQueryStatistics(&qs) < 0) {
         return false;
     }
@@ -35,7 +34,7 @@ static bool adapter_dedicated_usage(uint64_t *bytes)
     for (i = 0; i < nr_segments; i++) {
         memset(&qs, 0, sizeof(qs));
         qs.Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
-        qs.AdapterLuid = g_adapter_luid;
+        qs.AdapterLuid = luid;
         qs.QuerySegment.SegmentId = i;
         if (D3DKMTQueryStatistics(&qs) < 0) {
             return false;
@@ -91,8 +90,8 @@ bool aimdo_wddm_init(CUdevice dev)
         goto fail;
     }
     memcpy(&cuda_luid, hip_props.luid, sizeof(cuda_luid));
-    g_adapter_luid = cuda_luid;
-    g_adapter_luid_valid = true;
+    memcpy(&adapter_luid, &cuda_luid, sizeof(cuda_luid));
+    adapter_luid_valid = true;
 #else
     unsigned int node_mask;
     if (!CHECK_CU(cuDeviceGetLuid((char *)&cuda_luid, &node_mask, dev))) {
@@ -251,6 +250,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
             effective_budget = info.Budget;
             *prevailing_deficit_method = "WDDM budget";
             budget_queried = true;
+            process_usage = info.CurrentUsage;
             log(DEBUG,
                 "%s: WDDM budget=%zu MB usage=%zu MB reservation=%zu MB available=%zu MB\n",
                 __func__, (size_t)(info.Budget / M), (size_t)(info.CurrentUsage / M),

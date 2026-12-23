@@ -58,6 +58,8 @@ typedef struct AimdoContext {
 #if defined(_WIN32) || defined(_WIN64)
     void *_wddm_adapter; /* IDXGIAdapter3* */
     void *_dxcore_adapter; /* IDXCoreAdapter* */
+    uint64_t _adapter_luid; /* LUID */
+    bool _adapter_luid_valid;
     uint64_t _wddm_timestamp_last_check;
 #endif
 } AimdoContext;
@@ -98,6 +100,8 @@ bool set_devctx_for_current_cuda_device(void);
 #if defined(_WIN32) || defined(_WIN64)
 #define g_wddm_adapter              (*(IDXGIAdapter3 **)&g_devctx->_wddm_adapter)
 #define g_dxcore_adapter            (*(IDXCoreAdapter **)&g_devctx->_dxcore_adapter)
+#define adapter_luid                (g_devctx->_adapter_luid)
+#define adapter_luid_valid          (g_devctx->_adapter_luid_valid)
 #define wddm_timestamp_last_check   (g_devctx->_wddm_timestamp_last_check)
 #endif
 #define control_timestamp_last_check (g_devctx->_control_timestamp_last_check)
