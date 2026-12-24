@@ -214,6 +214,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
     bool budget_queried = false;
     bool used_nvml = false;
     uint64_t process_usage = 0;
+    ssize_t deficit;
 
     uint64_t now = GET_TICK();
 
@@ -261,7 +262,8 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
         }
     }
 
-    deficit_sync = (ssize_t)total_vram_usage + (ssize_t)WDDM_BUDGET_HEADROOM - (ssize_t)effective_budget;
+    /* budget_deficit() reads deficit_sync without a lock: publish it once, complete. */
+    deficit = (ssize_t)total_vram_usage + (ssize_t)WDDM_BUDGET_HEADROOM - (ssize_t)effective_budget;
 
 #if defined(__HIP_PLATFORM_AMD__)
     {
@@ -271,7 +273,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
         uint64_t adapter_usage = 0;
 
         if (process_usage && adapter_dedicated_usage(&adapter_usage) && adapter_usage > process_usage) {
-            deficit_sync += (ssize_t)(adapter_usage - process_usage);
+            deficit += (ssize_t)(adapter_usage - process_usage);
             log(DEBUG, "%s: adapter usage=%zu MB other processes=%zu MB\n", __func__,
                 (size_t)(adapter_usage / M), (size_t)((adapter_usage - process_usage) / M));
         }
@@ -289,11 +291,13 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
             "%s: device memory free=%zu MB total=%zu MB deficit_cuda=%zd MB\n",
             __func__, free_vram / M, total_vram / M, deficit_cuda / (ssize_t)M);
 
-        if (deficit_cuda > deficit_sync) {
-            deficit_sync = deficit_cuda;
+        if (deficit_cuda > deficit) {
+            deficit = deficit_cuda;
             *prevailing_deficit_method = used_nvml ? "NVML (Windows)" : "cuMemGetInfo (Windows)";
         }
     }
+
+    deficit_sync = deficit;
 
     log(DEBUG, "%s: prevailing method %s\n", __func__, *prevailing_deficit_method);
     return true;
