@@ -133,13 +133,13 @@ void plat_cleanup() {
     aimdo_cuda_runtime_cleanup();
 }
 
-bool cuda_budget_deficit(const char **prevailing_deficit_method) {
+bool cuda_budget_deficit(const char **prevailing_deficit_method, bool force) {
     uint64_t now = GET_TICK();
     size_t free_vram = 0;
     size_t total_vram = 0;
     bool used_nvml = false;
 
-    if (now - control_timestamp_last_check < 2000) {
+    if (!force && now - control_timestamp_last_check < 2000) {
         return true;
     }
     control_timestamp_last_check = now;

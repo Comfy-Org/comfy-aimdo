@@ -147,7 +147,7 @@ fail:
 #define CUDA_BUDGET_HEADROOM (192 * 1024 * 1024)
 #define NVML_BUDGET_HEADROOM (512 * 1024 * 1024)
 
-bool poll_budget_deficit(const char **prevailing_deficit_method)
+bool poll_budget_deficit(const char **prevailing_deficit_method, bool force)
 {
     DXGI_QUERY_VIDEO_MEMORY_INFO info;
     uint64_t effective_budget = vram_capacity;
@@ -157,7 +157,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
 
     uint64_t now = GET_TICK();
 
-    if (now - wddm_timestamp_last_check < 2000) {
+    if (!force && now - wddm_timestamp_last_check < 2000) {
         return true;
     }
     wddm_timestamp_last_check = now;

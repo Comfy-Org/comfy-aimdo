@@ -15,6 +15,7 @@ typedef struct ModelVBAR {
     CUdeviceptr vbar;
     size_t nr_pages;
     size_t watermark;
+    size_t watermark_cap;
     size_t watermark_limit;
 
     int device;
@@ -272,7 +273,7 @@ void *vbar_allocate(void *devctx, uint64_t size, int device,
     }
 
     mv->device = device;
-    mv->nr_pages = mv->watermark = nr_pages;
+    mv->nr_pages = mv->watermark = mv->watermark_cap = nr_pages;
     
     insert_vbar(mv);
 
@@ -313,7 +314,7 @@ bool vbar_set_watermark(void *devctx, void *vbar, uint64_t size) {
         }
     }
 
-    mv->watermark = watermark;
+    mv->watermark = mv->watermark_cap = watermark;
     return true;
 }
 
@@ -343,7 +344,7 @@ void vbar_prioritize(void *devctx, void *vbar, uint64_t clamp) {
     remove_vbar(mv);
     insert_vbar(mv);
 
-    mv->watermark = mv->nr_pages;
+    mv->watermark = mv->watermark_cap = mv->nr_pages;
 }
 
 SHARED_EXPORT
@@ -378,6 +379,7 @@ int vbar_fault(void *devctx, void *vbar, uint64_t offset, uint64_t size, uint32_
     int ret = VBAR_FAULT_SUCCESS;
     size_t signature_index = 0;
     bool miss_alloc_checked = false;
+    bool deficit_polled = false;
 
     set_devctx((AimdoContext *)devctx);
 
@@ -390,13 +392,30 @@ int vbar_fault(void *devctx, void *vbar, uint64_t offset, uint64_t size, uint32_
      * as the allocator is unreliable as it may not actually be called reliably when you
      * really need to know you have spilled.
      */
-    if (!vbars_free(budget_deficit(0))) {
+    ssize_t spike_deficit = budget_deficit(0);
+    if (spike_deficit > 0) {
+        spike_deficit = budget_deficit_fresh(0);
+        deficit_polled = true;
+    }
+    if (!vbars_free(spike_deficit)) {
         return VBAR_FAULT_ERROR;
     }
 
     if (page_end > mv->watermark) {
-        log(VVERBOSE, "VBAR Allocation is above watermark\n");
-        return VBAR_FAULT_OOM;
+        if (page_end <= mv->watermark_cap) {
+            size_t fault_start = VBAR_GET_PAGE_NR(offset);
+            size_t fault_bytes = page_end > fault_start ? (page_end - fault_start) * VBAR_PAGE_SIZE : 0;
+            ssize_t recover_deficit = deficit_polled ? budget_deficit(fault_bytes) : budget_deficit_fresh(fault_bytes);
+            deficit_polled = true;
+            if (recover_deficit <= 0) {
+                log(DEBUG, "VBAR raising watermark from %zu to %zu pages\n", mv->watermark, page_end);
+                mv->watermark = page_end;
+            }
+        }
+        if (page_end > mv->watermark) {
+            log(VVERBOSE, "VBAR Allocation is above watermark\n");
+            return VBAR_FAULT_OOM;
+        }
     }
 
     for (uint64_t page_nr = VBAR_GET_PAGE_NR(offset); page_nr < page_end; page_nr++) {
@@ -427,7 +446,12 @@ int vbar_fault(void *devctx, void *vbar, uint64_t offset, uint64_t size, uint32_
 
         log(VERBOSE, "VBAR needs to allocate VRAM for page %d\n", (int)page_nr);
 
-        if (budget_deficit(VBAR_PAGE_SIZE) > 0 ||
+        ssize_t page_deficit = budget_deficit(VBAR_PAGE_SIZE);
+        if (page_deficit > 0 && !deficit_polled) {
+            page_deficit = budget_deficit_fresh(VBAR_PAGE_SIZE);
+            deficit_polled = true;
+        }
+        if (page_deficit > 0 ||
             (err = three_stooges(vaddr, VBAR_PAGE_SIZE, mv->device, &rp->handle)) != CUDA_SUCCESS) {
             if (err != CUDA_ERROR_OUT_OF_MEMORY) {
                 log(AIMDO_LOG_ERROR, "VRAM Allocation failed (non OOM)\n");
