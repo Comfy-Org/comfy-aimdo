@@ -218,14 +218,15 @@ def set_simple_vram_headroom(headroom: int):
     One process wide value, compared against each device's own capacity. It
     is separate from the per device extra_vram_headroom given to
     init_devices(). Only the simple budget term reads it; the measured poll
-    term keeps its own compile time floor of 256 MB (VRAM_HEADROOM) and the
-    budget takes the larger of the two, so raising this above 256 MB is
-    honoured but lowering it below 256 MB changes nothing. Raising it takes
-    effect at the next VBAR fault or hooked device allocation and is honoured
-    by evicting VBAR pages only; torch allocations are counted against it
-    but never refused. Lowering it does not refill anything by itself: pages
-    come back when a VBAR is next prioritized, which ComfyUI does when it
-    loads a model.
+    term keeps its own compile time headroom (256 MB on Linux; on Windows
+    512 MB under the WDDM budget, or a quarter of the card on AMD if that is
+    more) and the budget takes the larger of the two, so this value matters
+    only when it asks for more than the measured term does, and lowering it
+    never lowers the measured headroom. Raising it takes effect at the next
+    VBAR fault or hooked device allocation and is honoured by evicting VBAR
+    pages only; torch allocations are counted against it but never refused.
+    Lowering it does not refill anything by itself: pages come back when a
+    VBAR is next prioritized, which ComfyUI does when it loads a model.
     """
     headroom = int(headroom)
     if headroom < 0 or headroom > (1 << 60):

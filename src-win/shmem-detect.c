@@ -6,6 +6,49 @@
 #include "dxcore_c.h"
 
 #if defined(__HIP_PLATFORM_AMD__)
+#include <winternl.h>
+#include <d3dkmthk.h>
+#pragma comment(lib, "gdi32.lib")
+
+/* Dedicated memory in use on the adapter by all processes: the figure Task Manager
+ * and the "GPU Adapter Memory \ Dedicated Usage" performance counter show.
+ */
+static bool adapter_dedicated_usage(uint64_t *bytes)
+{
+    D3DKMT_QUERYSTATISTICS qs = {0};
+    ULONG nr_segments, i;
+    uint64_t total = 0;
+    LUID luid;
+
+    if (!adapter_luid_valid) {
+        return false;
+    }
+    memcpy(&luid, &adapter_luid, sizeof(luid));
+    qs.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
+    qs.AdapterLuid = luid;
+    if (D3DKMTQueryStatistics(&qs) < 0) {
+        return false;
+    }
+    nr_segments = qs.QueryResult.AdapterInformation.NbSegments;
+
+    for (i = 0; i < nr_segments; i++) {
+        memset(&qs, 0, sizeof(qs));
+        qs.Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
+        qs.AdapterLuid = luid;
+        qs.QuerySegment.SegmentId = i;
+        if (D3DKMTQueryStatistics(&qs) < 0) {
+            return false;
+        }
+        if (!qs.QueryResult.SegmentInformation.Aperture) {
+            total += qs.QueryResult.SegmentInformation.BytesResident;
+        }
+    }
+    *bytes = total;
+    return true;
+}
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
 typedef union {
     struct {
         char name[256];
@@ -47,6 +90,8 @@ bool aimdo_wddm_init(CUdevice dev)
         goto fail;
     }
     memcpy(&cuda_luid, hip_props.luid, sizeof(cuda_luid));
+    memcpy(&adapter_luid, &cuda_luid, sizeof(cuda_luid));
+    adapter_luid_valid = true;
 #else
     unsigned int node_mask;
     if (!CHECK_CU(cuDeviceGetLuid((char *)&cuda_luid, &node_mask, dev))) {
@@ -143,7 +188,23 @@ fail:
  */
 
 /* FIXME: This should be 0 if sysmem fallback is disabled by the user */
+#if defined(__HIP_PLATFORM_AMD__)
+/* On AMD, Windows puts large allocations in shared memory well before the
+ * budget is reached: in a direct test, requests of 1-2 GiB were demoted with
+ * a third of the card free when the freed space was in gaps smaller than the
+ * request. With other processes counted (below), a quarter of the card kept
+ * our test decodes on the card. One 32 GB card; scaling it is an assumption.
+ */
+#define WDDM_BUDGET_HEADROOM MAX(512 * 1024 * 1024, (int64_t)(vram_capacity / 4))
+#else
 #define WDDM_BUDGET_HEADROOM (512 * 1024 * 1024)
+#endif
+
+/* A model load can allocate several GB per second, so a stale budget is
+ * overshot long before the next poll if this is in the order of seconds.
+ */
+#define WDDM_POLL_INTERVAL_MS 100
+
 #define CUDA_BUDGET_HEADROOM (192 * 1024 * 1024)
 #define NVML_BUDGET_HEADROOM (512 * 1024 * 1024)
 
@@ -154,10 +215,12 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
     size_t free_vram = 0, total_vram = 0;
     bool budget_queried = false;
     bool used_nvml = false;
+    uint64_t process_usage = 0;
+    ssize_t deficit, limit;
 
     uint64_t now = GET_TICK();
 
-    if (now - wddm_timestamp_last_check < 2000) {
+    if (now - wddm_timestamp_last_check < WDDM_POLL_INTERVAL_MS) {
         return true;
     }
     wddm_timestamp_last_check = now;
@@ -174,6 +237,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
             effective_budget = budget.budget;
             *prevailing_deficit_method = "DXCore budget";
             budget_queried = true;
+            process_usage = budget.currentUsage;
             log(DEBUG,
                 "%s: DXCore budget=%zu MB usage=%zu MB reservation=%zu MB available=%zu MB\n",
                 __func__, (size_t)(budget.budget / M), (size_t)(budget.currentUsage / M),
@@ -189,6 +253,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
             effective_budget = info.Budget;
             *prevailing_deficit_method = "WDDM budget";
             budget_queried = true;
+            process_usage = info.CurrentUsage;
             log(DEBUG,
                 "%s: WDDM budget=%zu MB usage=%zu MB reservation=%zu MB available=%zu MB\n",
                 __func__, (size_t)(info.Budget / M), (size_t)(info.CurrentUsage / M),
@@ -199,7 +264,35 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
         }
     }
 
-    deficit_sync = (ssize_t)(total_vram_usage + WDDM_BUDGET_HEADROOM) - (ssize_t)effective_budget;
+    limit = (ssize_t)effective_budget;
+
+#if defined(__HIP_PLATFORM_AMD__)
+    if (budget_queried) {
+        /* Windows reports the budget of the whole card, whatever other
+         * processes hold, until about three quarters of the card is committed.
+         * From then on it reports a lower figure, and for the process holding
+         * the most that figure is already short by roughly what the others
+         * hold: taking them off it would count them twice. So take them off
+         * the highest budget seen and use the lower of the two. hipMemGetInfo
+         * below does not see the other processes either.
+         */
+        uint64_t adapter_usage = 0;
+
+        if (effective_budget > wddm_budget_max) {
+            wddm_budget_max = effective_budget;
+        }
+        if (process_usage && adapter_dedicated_usage(&adapter_usage) && adapter_usage > process_usage) {
+            ssize_t others = (ssize_t)(adapter_usage - process_usage);
+
+            limit = MIN(limit, (ssize_t)wddm_budget_max - others);
+            log(DEBUG, "%s: adapter usage=%zu MB other processes=%zu MB limit=%zd MB\n", __func__,
+                (size_t)(adapter_usage / M), (size_t)(others / M), limit / (ssize_t)M);
+        }
+    }
+#endif
+
+    /* budget_deficit() reads deficit_sync without a lock: publish it once, complete. */
+    deficit = (ssize_t)total_vram_usage + (ssize_t)WDDM_BUDGET_HEADROOM - limit;
 
 #if defined(AIMDO_CUDA)
     used_nvml = nvml_device && aimdo_nvml_memory_info(nvml_device, &free_vram, &total_vram);
@@ -212,11 +305,13 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
             "%s: device memory free=%zu MB total=%zu MB deficit_cuda=%zd MB\n",
             __func__, free_vram / M, total_vram / M, deficit_cuda / (ssize_t)M);
 
-        if (deficit_cuda > deficit_sync) {
-            deficit_sync = deficit_cuda;
+        if (deficit_cuda > deficit) {
+            deficit = deficit_cuda;
             *prevailing_deficit_method = used_nvml ? "NVML (Windows)" : "cuMemGetInfo (Windows)";
         }
     }
+
+    deficit_sync = deficit;
 
     log(DEBUG, "%s: prevailing method %s\n", __func__, *prevailing_deficit_method);
     return true;
