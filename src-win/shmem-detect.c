@@ -189,9 +189,11 @@ fail:
 
 /* FIXME: This should be 0 if sysmem fallback is disabled by the user */
 #if defined(__HIP_PLATFORM_AMD__)
-/* On AMD the budget is close to the whole card less other processes, but Windows
- * starts moving allocations to shared memory when the card is about 80% full.
- * Measured on a 32 GB card; scaling it with the capacity is an assumption.
+/* On AMD, Windows puts large allocations in shared memory well before the
+ * budget is reached: in a direct test, requests of 1-2 GiB were demoted with
+ * a third of the card free when the freed space was in gaps smaller than the
+ * request. With other processes counted (below), a quarter of the card kept
+ * our test decodes on the card. One 32 GB card; scaling it is an assumption.
  */
 #define WDDM_BUDGET_HEADROOM MAX(512 * 1024 * 1024, (int64_t)(vram_capacity / 4))
 #else
@@ -214,7 +216,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
     bool budget_queried = false;
     bool used_nvml = false;
     uint64_t process_usage = 0;
-    ssize_t deficit;
+    ssize_t deficit, limit;
 
     uint64_t now = GET_TICK();
 
@@ -262,23 +264,35 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
         }
     }
 
-    /* budget_deficit() reads deficit_sync without a lock: publish it once, complete. */
-    deficit = (ssize_t)total_vram_usage + (ssize_t)WDDM_BUDGET_HEADROOM - (ssize_t)effective_budget;
+    limit = (ssize_t)effective_budget;
 
 #if defined(__HIP_PLATFORM_AMD__)
-    {
-        /* Neither the budget nor hipMemGetInfo below accounts for what other
-         * processes hold on the card, so count it here.
+    if (budget_queried) {
+        /* Windows reports the budget of the whole card, whatever other
+         * processes hold, until about three quarters of the card is committed.
+         * From then on it reports a lower figure, and for the process holding
+         * the most that figure is already short by roughly what the others
+         * hold: taking them off it would count them twice. So take them off
+         * the highest budget seen and use the lower of the two. hipMemGetInfo
+         * below does not see the other processes either.
          */
         uint64_t adapter_usage = 0;
 
+        if (effective_budget > wddm_budget_max) {
+            wddm_budget_max = effective_budget;
+        }
         if (process_usage && adapter_dedicated_usage(&adapter_usage) && adapter_usage > process_usage) {
-            deficit += (ssize_t)(adapter_usage - process_usage);
-            log(DEBUG, "%s: adapter usage=%zu MB other processes=%zu MB\n", __func__,
-                (size_t)(adapter_usage / M), (size_t)((adapter_usage - process_usage) / M));
+            ssize_t others = (ssize_t)(adapter_usage - process_usage);
+
+            limit = MIN(limit, (ssize_t)wddm_budget_max - others);
+            log(DEBUG, "%s: adapter usage=%zu MB other processes=%zu MB limit=%zd MB\n", __func__,
+                (size_t)(adapter_usage / M), (size_t)(others / M), limit / (ssize_t)M);
         }
     }
 #endif
+
+    /* budget_deficit() reads deficit_sync without a lock: publish it once, complete. */
+    deficit = (ssize_t)total_vram_usage + (ssize_t)WDDM_BUDGET_HEADROOM - limit;
 
 #if defined(AIMDO_CUDA)
     used_nvml = nvml_device && aimdo_nvml_memory_info(nvml_device, &free_vram, &total_vram);

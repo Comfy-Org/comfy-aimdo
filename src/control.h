@@ -61,6 +61,7 @@ typedef struct AimdoContext {
     uint64_t _adapter_luid; /* LUID */
     bool _adapter_luid_valid;
     uint64_t _wddm_timestamp_last_check;
+    uint64_t _wddm_budget_max; /* highest budget a poll has returned */
 #endif
 } AimdoContext;
 
@@ -103,6 +104,7 @@ bool set_devctx_for_current_cuda_device(void);
 #define adapter_luid                (g_devctx->_adapter_luid)
 #define adapter_luid_valid          (g_devctx->_adapter_luid_valid)
 #define wddm_timestamp_last_check   (g_devctx->_wddm_timestamp_last_check)
+#define wddm_budget_max             (g_devctx->_wddm_budget_max)
 #endif
 #define control_timestamp_last_check (g_devctx->_control_timestamp_last_check)
 
