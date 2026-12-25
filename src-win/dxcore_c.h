@@ -18,7 +18,8 @@ typedef enum DXCoreAdapterProperty {
 } DXCoreAdapterProperty;
 
 typedef enum DXCoreAdapterState {
-    DXCoreAdapterState_AdapterMemoryBudget = 1
+    DXCoreAdapterState_AdapterMemoryBudget = 1,
+    DXCoreAdapterState_AdapterMemoryUsageBytes = 2
 } DXCoreAdapterState;
 
 typedef enum DXCoreSegmentGroup {
@@ -37,6 +38,21 @@ typedef struct DXCoreAdapterMemoryBudget {
     uint64_t availableForReservation;
     uint64_t currentReservation;
 } DXCoreAdapterMemoryBudget;
+
+typedef enum DXCoreMemoryType {
+    DXCoreMemoryType_Dedicated = 0,
+    DXCoreMemoryType_Shared = 1
+} DXCoreMemoryType;
+
+typedef struct DXCoreMemoryQueryInput {
+    uint32_t physicalAdapterIndex;
+    DXCoreMemoryType memoryType;
+} DXCoreMemoryQueryInput;
+
+typedef struct DXCoreMemoryUsage {
+    uint64_t committed;
+    uint64_t resident;
+} DXCoreMemoryUsage;
 
 typedef struct IDXCoreAdapter IDXCoreAdapter;
 typedef struct IDXCoreAdapterFactory IDXCoreAdapterFactory;

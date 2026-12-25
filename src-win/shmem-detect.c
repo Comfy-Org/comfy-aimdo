@@ -145,7 +145,33 @@ fail:
 /* FIXME: This should be 0 if sysmem fallback is disabled by the user */
 #define WDDM_BUDGET_HEADROOM (512 * 1024 * 1024)
 #define CUDA_BUDGET_HEADROOM (192 * 1024 * 1024)
-#define NVML_BUDGET_HEADROOM (512 * 1024 * 1024)
+
+#if defined(__HIP_PLATFORM_AMD__)
+/* GPU work can slow down severalfold on a card about 75% full, well before the budget is reached. */
+#define ADAPTER_BUDGET_HEADROOM ((ssize_t)(vram_capacity / 10 * 3))
+#define ADAPTER_METHOD "DXCore adapter usage"
+
+/* hipMemGetInfo and the DXCore budget do not see VRAM held by other processes. */
+static bool adapter_memory_info(size_t *free_bytes, size_t *total_bytes)
+{
+    DXCoreMemoryQueryInput query = { .memoryType = DXCoreMemoryType_Dedicated };
+    DXCoreMemoryUsage usage = {0};
+
+    if (!g_dxcore_adapter ||
+        FAILED(g_dxcore_adapter->lpVtbl->QueryState(g_dxcore_adapter, DXCoreAdapterState_AdapterMemoryUsageBytes,
+                                                    sizeof(query), &query, sizeof(usage), &usage))) {
+        return false;
+    }
+    log(DEBUG, "%s: adapter committed=%zu MB resident=%zu MB\n", __func__,
+        (size_t)(usage.committed / M), (size_t)(usage.resident / M));
+    *total_bytes = vram_capacity;
+    *free_bytes = vram_capacity > usage.resident ? (size_t)(vram_capacity - usage.resident) : 0;
+    return true;
+}
+#else
+#define ADAPTER_BUDGET_HEADROOM (512 * 1024 * 1024)
+#define ADAPTER_METHOD "NVML (Windows)"
+#endif
 
 bool poll_budget_deficit(const char **prevailing_deficit_method)
 {
@@ -153,7 +179,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
     uint64_t effective_budget = vram_capacity;
     size_t free_vram = 0, total_vram = 0;
     bool budget_queried = false;
-    bool used_nvml = false;
+    bool used_adapter = false;
 
     uint64_t now = GET_TICK();
 
@@ -202,10 +228,12 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
     deficit_sync = (ssize_t)(total_vram_usage + WDDM_BUDGET_HEADROOM) - (ssize_t)effective_budget;
 
 #if defined(AIMDO_CUDA)
-    used_nvml = nvml_device && aimdo_nvml_memory_info(nvml_device, &free_vram, &total_vram);
+    used_adapter = nvml_device && aimdo_nvml_memory_info(nvml_device, &free_vram, &total_vram);
+#elif defined(__HIP_PLATFORM_AMD__)
+    used_adapter = adapter_memory_info(&free_vram, &total_vram);
 #endif
-    if (used_nvml || CHECK_CU(cuMemGetInfo(&free_vram, &total_vram))) {
-        ssize_t headroom = used_nvml ? NVML_BUDGET_HEADROOM : CUDA_BUDGET_HEADROOM / 2;
+    if (used_adapter || CHECK_CU(cuMemGetInfo(&free_vram, &total_vram))) {
+        ssize_t headroom = used_adapter ? ADAPTER_BUDGET_HEADROOM : CUDA_BUDGET_HEADROOM / 2;
         ssize_t deficit_cuda = headroom - (ssize_t)free_vram;
 
         log(DEBUG,
@@ -214,7 +242,7 @@ bool poll_budget_deficit(const char **prevailing_deficit_method)
 
         if (deficit_cuda > deficit_sync) {
             deficit_sync = deficit_cuda;
-            *prevailing_deficit_method = used_nvml ? "NVML (Windows)" : "cuMemGetInfo (Windows)";
+            *prevailing_deficit_method = used_adapter ? ADAPTER_METHOD : "cuMemGetInfo (Windows)";
         }
     }
 
