@@ -404,7 +404,12 @@ int vbar_fault(void *devctx, void *vbar, uint64_t offset, uint64_t size, uint32_
     if (page_end > mv->watermark) {
         if (page_end <= mv->watermark_cap) {
             size_t fault_start = VBAR_GET_PAGE_NR(offset);
-            size_t fault_bytes = page_end > fault_start ? (page_end - fault_start) * VBAR_PAGE_SIZE : 0;
+            size_t fault_bytes = 0;
+            for (size_t page_nr = fault_start; page_nr < page_end; page_nr++) {
+                if (!mv->residency_map[page_nr].handle) {
+                    fault_bytes += VBAR_PAGE_SIZE;
+                }
+            }
             ssize_t recover_deficit = deficit_polled ? budget_deficit(fault_bytes) : budget_deficit_fresh(fault_bytes);
             deficit_polled = true;
             if (recover_deficit <= 0) {
