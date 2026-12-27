@@ -31,7 +31,7 @@ typedef struct CUstream_st *cudaStream_t;
 #include <assert.h>
 
 /* control.c */
-bool cuda_budget_deficit(const char **prevailing_deficit_method);
+bool cuda_budget_deficit(const char **prevailing_deficit_method, bool force);
 
 #if defined(_WIN32) || defined(_WIN64)
 
@@ -44,7 +44,7 @@ typedef SSIZE_T ssize_t;
 /* shmem-detect.c */
 bool aimdo_wddm_init(CUdevice dev);
 void aimdo_wddm_cleanup();
-bool poll_budget_deficit(const char **prevailing_deficit_method);
+bool poll_budget_deficit(const char **prevailing_deficit_method, bool force);
 /* cuda-detour.c */
 bool aimdo_setup_hooks();
 void aimdo_teardown_hooks();
@@ -58,8 +58,8 @@ static inline void aimdo_wddm_cleanup() {}
 bool aimdo_setup_hooks(void);
 void aimdo_teardown_hooks(void);
 
-static inline bool poll_budget_deficit(const char **prevailing_deficit_method) {
-    return cuda_budget_deficit(prevailing_deficit_method);
+static inline bool poll_budget_deficit(const char **prevailing_deficit_method, bool force) {
+    return cuda_budget_deficit(prevailing_deficit_method, force);
 }
 
 #endif
@@ -147,23 +147,32 @@ void aimdo_log(int level, const char *file, int line, const char *format, ...);
 #define VRAM_HEADROOM (256 * 1024 * 1024)
 extern int64_t simple_vram_headroom;
 
-static inline ssize_t budget_deficit(size_t size) {
+static inline ssize_t budget_deficit_impl(size_t size, bool force) {
     ssize_t deficit_simple, deficit_delta;
     ssize_t deficit;
     const char *prevailing_deficit_method = "unknown";
 
-    poll_budget_deficit(&prevailing_deficit_method);
+    poll_budget_deficit(&prevailing_deficit_method, force);
     deficit_simple = (ssize_t)(total_vram_usage + size) + (ssize_t)simple_vram_headroom -
                      (ssize_t)vram_capacity;
     deficit_delta = deficit_sync + (ssize_t)total_vram_usage -
                     (ssize_t)total_vram_last_check + (ssize_t)size;
     deficit = MAX(deficit_simple, deficit_delta) + (ssize_t)extra_vram_headroom;
     if (deficit > 0) {
-        log(DEBUG, "%s: Prevailing Method: %s Deficit: %zu Extra Headroom: %zu Alloc Size %zu\n", __func__,
+        log(DEBUG, "%s: Prevailing Method: %s Deficit: %zu Extra Headroom: %zu Alloc Size %zu\n",
+            force ? "budget_deficit_fresh" : "budget_deficit",
             deficit_simple > deficit_delta ? "simple" : prevailing_deficit_method,
             (size_t)deficit / M, (size_t)extra_vram_headroom / M, size / M);
     }
     return deficit;
+}
+
+static inline ssize_t budget_deficit(size_t size) {
+    return budget_deficit_impl(size, false);
+}
+
+static inline ssize_t budget_deficit_fresh(size_t size) {
+    return budget_deficit_impl(size, true);
 }
 
 static inline int check_cu_impl(CUresult res, const char *label, int oom_level, int error_level) {
