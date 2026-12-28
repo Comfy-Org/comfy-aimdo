@@ -51,6 +51,7 @@ struct Event {
     Event *walk_next; // Scratch link for serial graph walks, not replay topology.
     Event *allocation_previous;
     bool rogue_owned;
+    bool deferred_free;
     AllocationState *snapshot;
     SmallRange *small_snapshot;
 };
@@ -158,6 +159,28 @@ static void free_small_ranges(SmallRange *range) {
         SmallRange *next = range->next;
         free(range);
         range = next;
+    }
+}
+
+static void defer_graph_free(MallocGraph *g, CUdeviceptr ptr) {
+    Event *event = &g->root;
+    event->walk_next = NULL;
+    while (event) {
+        Event *pending = event->walk_next;
+        if ((event->type == EV_ALLOC || event->type == EV_ALLOC_SMALL) &&
+            candidate_ptr(g, event) == ptr) {
+            event->deferred_free = true;
+        }
+        for (size_t i = event->next_count; i > 0; i--) {
+            Event *next = event->next[i - 1];
+            next->walk_next = pending;
+            pending = next;
+            if (next->type == EV_CALL) {
+                next->scope->walk_next = pending;
+                pending = next->scope;
+            }
+        }
+        event = pending;
     }
 }
 
@@ -302,6 +325,11 @@ static bool collect_rogue_candidates(MallocGraph *g) {
 
     while (allocation) {
         Event *previous = allocation->allocation_previous;
+        if (allocation->deferred_free) {
+            allocation->allocation_previous = NULL;
+            allocation = previous;
+            continue;
+        }
         if (!register_rogue_candidate(candidate_ptr(g, allocation))) {
             g->failed = true;
             return false;
@@ -1020,7 +1048,7 @@ bool malloc_graph_alloc(CUdeviceptr *ptr, size_t size, CUstream stream, int *res
 bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
     MallocGraph *g = active_graph;
 
-    if (!g || graph_failed(g) || g->paused || stream != g->stream) {
+    if (!g) {
         return false;
     }
 
@@ -1034,6 +1062,12 @@ bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
     size_t value = small ? ptr - small_base : (ptr - base) / MG_PAGE;
 
     *result = 0;
+    if (graph_failed(g) || g->paused || stream != g->stream) {
+        g->failed = true;
+        defer_graph_free(g, ptr);
+        return true;
+    }
+
     if (!g->state->recording) {
         EventType type = small ? EV_FREE_SMALL : EV_FREE;
         Event *match = find_event(g, type, value, 0, NULL);
@@ -1041,7 +1075,11 @@ bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
             g->state->cursor = match;
             return true;
         }
-        RETURN_G_FAILED(!start_recording(g), true);
+        if (!start_recording(g)) {
+            g->failed = true;
+            defer_graph_free(g, ptr);
+            return true;
+        }
     }
 
     if (small) {
@@ -1049,9 +1087,13 @@ bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
         while (*entry && (*entry)->offset != value) {
             entry = &(*entry)->next;
         }
-        RETURN_G_FAILED(!*entry || (*entry)->owner_depth != g->state->depth ||
-                        !event(g, EV_FREE_SMALL, value, 0) ||
-                        !untrack_allocation(g, (*entry)->allocation), true);
+        if (!*entry || (*entry)->owner_depth != g->state->depth ||
+            !event(g, EV_FREE_SMALL, value, 0) ||
+            !untrack_allocation(g, (*entry)->allocation)) {
+            g->failed = true;
+            defer_graph_free(g, ptr);
+            return true;
+        }
 
         SmallRange *range = *entry;
         *entry = range->next;
@@ -1061,9 +1103,13 @@ bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
     }
 
     VirtualPage *first = &g->allocations.virtual_pages[value];
-    RETURN_G_FAILED(first->owner_depth != g->state->depth || !first->va_span ||
-                    !event(g, EV_FREE, value, 0) ||
-                    !untrack_allocation(g, first->allocation), true);
+    if (first->owner_depth != g->state->depth || !first->va_span ||
+        !event(g, EV_FREE, value, 0) ||
+        !untrack_allocation(g, first->allocation)) {
+        g->failed = true;
+        defer_graph_free(g, ptr);
+        return true;
+    }
 
     for (size_t j = 0; j < first->va_span; j++) {
         g->allocations.physical_live[g->va_phys[value + j]] = false;
