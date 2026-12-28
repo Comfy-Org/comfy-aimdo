@@ -31,7 +31,6 @@ typedef struct Event Event;
 typedef struct State State;
 typedef struct AllocationState AllocationState;
 typedef struct SmallRange SmallRange;
-typedef struct DeferredFree DeferredFree;
 
 struct Event {
     EventType type;
@@ -52,6 +51,7 @@ struct Event {
     Event *walk_next; // Scratch link for serial graph walks, not replay topology.
     Event *allocation_previous;
     bool rogue_owned;
+    bool deferred_free;
     AllocationState *snapshot;
     SmallRange *small_snapshot;
 };
@@ -82,11 +82,6 @@ struct SmallRange {
     SmallRange *next;
 };
 
-struct DeferredFree {
-    CUdeviceptr ptr;
-    DeferredFree *next;
-};
-
 struct AllocationState {
     VirtualPage virtual_pages[MG_PAGES];
     bool physical_live[MG_PAGES];
@@ -102,7 +97,6 @@ typedef struct {
     Event root;
     State *state;
     Event *rogue_candidates;
-    DeferredFree *deferred_frees;
 
     AllocationState allocations;
     SmallRange *small_ranges;
@@ -169,29 +163,24 @@ static void free_small_ranges(SmallRange *range) {
 }
 
 static void defer_graph_free(MallocGraph *g, CUdeviceptr ptr) {
-    DeferredFree *entry = malloc(sizeof(*entry));
-    if (!entry) {
-        return;
-    }
-    entry->ptr = ptr;
-    entry->next = g->deferred_frees;
-    g->deferred_frees = entry;
-}
-
-static bool is_deferred_free(MallocGraph *g, CUdeviceptr ptr) {
-    for (DeferredFree *entry = g->deferred_frees; entry; entry = entry->next) {
-        if (entry->ptr == ptr) {
-            return true;
+    Event *event = &g->root;
+    event->walk_next = NULL;
+    while (event) {
+        Event *pending = event->walk_next;
+        if ((event->type == EV_ALLOC || event->type == EV_ALLOC_SMALL) &&
+            candidate_ptr(g, event) == ptr) {
+            event->deferred_free = true;
         }
-    }
-    return false;
-}
-
-static void free_deferred_frees(MallocGraph *g) {
-    while (g->deferred_frees) {
-        DeferredFree *entry = g->deferred_frees;
-        g->deferred_frees = entry->next;
-        free(entry);
+        for (size_t i = event->next_count; i > 0; i--) {
+            Event *next = event->next[i - 1];
+            next->walk_next = pending;
+            pending = next;
+            if (next->type == EV_CALL) {
+                next->scope->walk_next = pending;
+                pending = next->scope;
+            }
+        }
+        event = pending;
     }
 }
 
@@ -336,7 +325,7 @@ static bool collect_rogue_candidates(MallocGraph *g) {
 
     while (allocation) {
         Event *previous = allocation->allocation_previous;
-        if (is_deferred_free(g, candidate_ptr(g, allocation))) {
+        if (allocation->deferred_free) {
             allocation->allocation_previous = NULL;
             allocation = previous;
             continue;
@@ -743,7 +732,6 @@ static bool abort_graph(MallocGraph *g) {
         return false;
     }
     free_rogue_candidates(g);
-    free_deferred_frees(g);
     g->aborted = true;
     return true;
 }
@@ -1376,7 +1364,6 @@ SHARED_EXPORT void malloc_graph_destroy(void *handle) {
     free_small_ranges(g->root.small_snapshot);
     free_small_ranges(g->small_ranges);
     free_small_ranges(g->small_unusable);
-    free_deferred_frees(g);
     free(g->root.snapshot);
     free_events(g->root.next, g->root.next_count);
     free(g);

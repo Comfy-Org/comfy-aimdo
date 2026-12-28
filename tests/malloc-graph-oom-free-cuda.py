@@ -19,10 +19,10 @@ baseline = aimdo.get_total_vram_usage()
 # 1. OOM inside an ATen op unwinds and frees graph-owned temporaries before Python resumes.
 graph = aimdo.record(torch.cuda.current_stream())
 graph.push("block")
-free_mem = torch.cuda.mem_get_info()[0]
-n = (int(free_mem * 0.15) // 2) // 6144 * 6144
+budget = min(torch.cuda.mem_get_info()[0], 64 * G)
+n = (int(budget * 0.15) // 2) // 6144 * 6144
 x = torch.empty(n, dtype=torch.bfloat16, device="cuda")
-filler = torch.empty(int(free_mem * 0.15), dtype=torch.uint8, device="cuda")
+filler = torch.empty(int(budget * 0.15), dtype=torch.uint8, device="cuda")
 q = x.view(-1, 48, 128).transpose(0, 1).float()
 try:
     F.rms_norm(q, (128,), eps=1e-5)
