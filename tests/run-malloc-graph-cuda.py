@@ -50,6 +50,7 @@ TESTS = (
     "malloc-graph-rogue-reuse-cuda.py",
     "malloc-graph-small-rogue-cuda.py",
     "malloc-graph-abort-cuda.py",
+    "malloc-graph-oom-free-cuda.py",
 )
 
 directory = Path(__file__).parent

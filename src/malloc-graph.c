@@ -31,6 +31,7 @@ typedef struct Event Event;
 typedef struct State State;
 typedef struct AllocationState AllocationState;
 typedef struct SmallRange SmallRange;
+typedef struct DeferredFree DeferredFree;
 
 struct Event {
     EventType type;
@@ -81,6 +82,11 @@ struct SmallRange {
     SmallRange *next;
 };
 
+struct DeferredFree {
+    CUdeviceptr ptr;
+    DeferredFree *next;
+};
+
 struct AllocationState {
     VirtualPage virtual_pages[MG_PAGES];
     bool physical_live[MG_PAGES];
@@ -96,6 +102,7 @@ typedef struct {
     Event root;
     State *state;
     Event *rogue_candidates;
+    DeferredFree *deferred_frees;
 
     AllocationState allocations;
     SmallRange *small_ranges;
@@ -158,6 +165,33 @@ static void free_small_ranges(SmallRange *range) {
         SmallRange *next = range->next;
         free(range);
         range = next;
+    }
+}
+
+static void defer_graph_free(MallocGraph *g, CUdeviceptr ptr) {
+    DeferredFree *entry = malloc(sizeof(*entry));
+    if (!entry) {
+        return;
+    }
+    entry->ptr = ptr;
+    entry->next = g->deferred_frees;
+    g->deferred_frees = entry;
+}
+
+static bool is_deferred_free(MallocGraph *g, CUdeviceptr ptr) {
+    for (DeferredFree *entry = g->deferred_frees; entry; entry = entry->next) {
+        if (entry->ptr == ptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void free_deferred_frees(MallocGraph *g) {
+    while (g->deferred_frees) {
+        DeferredFree *entry = g->deferred_frees;
+        g->deferred_frees = entry->next;
+        free(entry);
     }
 }
 
@@ -302,6 +336,11 @@ static bool collect_rogue_candidates(MallocGraph *g) {
 
     while (allocation) {
         Event *previous = allocation->allocation_previous;
+        if (is_deferred_free(g, candidate_ptr(g, allocation))) {
+            allocation->allocation_previous = NULL;
+            allocation = previous;
+            continue;
+        }
         if (!register_rogue_candidate(candidate_ptr(g, allocation))) {
             g->failed = true;
             return false;
@@ -704,6 +743,7 @@ static bool abort_graph(MallocGraph *g) {
         return false;
     }
     free_rogue_candidates(g);
+    free_deferred_frees(g);
     g->aborted = true;
     return true;
 }
@@ -1020,7 +1060,7 @@ bool malloc_graph_alloc(CUdeviceptr *ptr, size_t size, CUstream stream, int *res
 bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
     MallocGraph *g = active_graph;
 
-    if (!g || graph_failed(g) || g->paused || stream != g->stream) {
+    if (!g) {
         return false;
     }
 
@@ -1034,6 +1074,12 @@ bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
     size_t value = small ? ptr - small_base : (ptr - base) / MG_PAGE;
 
     *result = 0;
+    if (graph_failed(g) || g->paused || stream != g->stream) {
+        g->failed = true;
+        defer_graph_free(g, ptr);
+        return true;
+    }
+
     if (!g->state->recording) {
         EventType type = small ? EV_FREE_SMALL : EV_FREE;
         Event *match = find_event(g, type, value, 0, NULL);
@@ -1041,7 +1087,11 @@ bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
             g->state->cursor = match;
             return true;
         }
-        RETURN_G_FAILED(!start_recording(g), true);
+        if (!start_recording(g)) {
+            g->failed = true;
+            defer_graph_free(g, ptr);
+            return true;
+        }
     }
 
     if (small) {
@@ -1049,9 +1099,13 @@ bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
         while (*entry && (*entry)->offset != value) {
             entry = &(*entry)->next;
         }
-        RETURN_G_FAILED(!*entry || (*entry)->owner_depth != g->state->depth ||
-                        !event(g, EV_FREE_SMALL, value, 0) ||
-                        !untrack_allocation(g, (*entry)->allocation), true);
+        if (!*entry || (*entry)->owner_depth != g->state->depth ||
+            !event(g, EV_FREE_SMALL, value, 0) ||
+            !untrack_allocation(g, (*entry)->allocation)) {
+            g->failed = true;
+            defer_graph_free(g, ptr);
+            return true;
+        }
 
         SmallRange *range = *entry;
         *entry = range->next;
@@ -1061,9 +1115,13 @@ bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
     }
 
     VirtualPage *first = &g->allocations.virtual_pages[value];
-    RETURN_G_FAILED(first->owner_depth != g->state->depth || !first->va_span ||
-                    !event(g, EV_FREE, value, 0) ||
-                    !untrack_allocation(g, first->allocation), true);
+    if (first->owner_depth != g->state->depth || !first->va_span ||
+        !event(g, EV_FREE, value, 0) ||
+        !untrack_allocation(g, first->allocation)) {
+        g->failed = true;
+        defer_graph_free(g, ptr);
+        return true;
+    }
 
     for (size_t j = 0; j < first->va_span; j++) {
         g->allocations.physical_live[g->va_phys[value + j]] = false;
@@ -1318,6 +1376,7 @@ SHARED_EXPORT void malloc_graph_destroy(void *handle) {
     free_small_ranges(g->root.small_snapshot);
     free_small_ranges(g->small_ranges);
     free_small_ranges(g->small_unusable);
+    free_deferred_frees(g);
     free(g->root.snapshot);
     free_events(g->root.next, g->root.next_count);
     free(g);
