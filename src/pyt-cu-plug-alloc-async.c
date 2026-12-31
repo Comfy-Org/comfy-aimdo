@@ -123,7 +123,7 @@ static inline void account_alloc(CUdeviceptr ptr, size_t size) {
     allocations_unlock();
 }
 
-static inline void account_free(CUdeviceptr ptr, CUstream hStream) {
+static bool account_free_current(CUdeviceptr ptr, CUstream hStream) {
     SizeEntry *entry;
     SizeEntry **prev;
     unsigned int h = size_hash(ptr);
@@ -141,14 +141,31 @@ static inline void account_free(CUdeviceptr ptr, CUstream hStream) {
 
             allocations_unlock();
             free(entry);
-            return;
+            return true;
         }
         prev = &entry->next;
         entry = entry->next;
     }
     allocations_unlock();
+    return false;
+}
 
-    log(DEBUG, "%s: could not account free at %p\n", __func__, (void *)(uintptr_t)ptr);
+/* Pytorch empties the caches of all devices without switching the current device,
+ * so the owner of the pointer can be any of them.
+ */
+static void account_free(CUdeviceptr ptr, CUstream hStream) {
+    AimdoContext *current = g_devctx;
+    bool found = account_free_current(ptr, hStream);
+
+    for (AimdoContext *i = next_devctx(NULL); i && !found; i = next_devctx(i)) {
+        set_devctx(i);
+        found = account_free_current(ptr, hStream);
+    }
+    set_devctx(current);
+
+    if (!found) {
+        log(DEBUG, "%s: could not account free at %p\n", __func__, (void *)(uintptr_t)ptr);
+    }
 }
 
 int aimdo_cuda_malloc(CUdeviceptr *devPtr, size_t size,
