@@ -85,6 +85,12 @@ void *get_devctx(int device_id) {
     return NULL;
 }
 
+AimdoContext *next_devctx(AimdoContext *devctx) {
+    size_t i = devctx ? (size_t)(devctx - g_all_devctxs) + 1 : 0;
+
+    return i < g_all_devctx_count ? &g_all_devctxs[i] : NULL;
+}
+
 bool set_devctx_for_device(int device_id) {
     for (size_t i = 0; i < g_all_devctx_count; i++) {
         if (g_all_devctxs[i]._device_id == device_id) {
