@@ -150,20 +150,23 @@ static bool account_free_current(CUdeviceptr ptr, CUstream hStream) {
     return false;
 }
 
-/* Pytorch empties the caches of all devices without switching the current device,
- * so the owner of the pointer can be any of them.
+/* PyTorch empties the caches of all devices without switching the current device.
+ * The owner may be managed even when the current device isn't.
  */
 static void account_free(CUdeviceptr ptr, CUstream hStream) {
     AimdoContext *current = g_devctx;
-    bool found = account_free_current(ptr, hStream);
+    bool found = current && account_free_current(ptr, hStream);
 
     for (AimdoContext *i = next_devctx(NULL); i && !found; i = next_devctx(i)) {
+        if (i == current) {
+            continue;
+        }
         set_devctx(i);
         found = account_free_current(ptr, hStream);
     }
     set_devctx(current);
 
-    if (!found) {
+    if (!found && current) {
         log(DEBUG, "%s: could not account free at %p\n", __func__, (void *)(uintptr_t)ptr);
     }
 }
@@ -216,10 +219,7 @@ int aimdo_cuda_free(CUdeviceptr devPtr,
     if (!true_cuMemFree_v2) {
         return 1;
     }
-    if (!set_devctx_for_current_cuda_device()) {
-        return true_cuMemFree_v2(devPtr);
-    }
-    if (free_rogue(devPtr, &status)) {
+    if (set_devctx_for_current_cuda_device() && free_rogue(devPtr, &status)) {
         return status;
     }
 
@@ -290,14 +290,13 @@ int aimdo_cuda_free_async(CUdeviceptr devPtr, CUstream hStream,
     if (!true_cuMemFreeAsync) {
         return 1;
     }
-    if (!set_devctx_for_current_cuda_device()) {
-        return true_cuMemFreeAsync(devPtr, hStream);
-    }
-    if (free_rogue(devPtr, &status)) {
-        return status;
-    }
-    if (malloc_graph_free(devPtr, hStream, &status)) {
-        return status;
+    if (set_devctx_for_current_cuda_device()) {
+        if (free_rogue(devPtr, &status)) {
+            return status;
+        }
+        if (malloc_graph_free(devPtr, hStream, &status)) {
+            return status;
+        }
     }
 
     status = true_cuMemFreeAsync(devPtr, hStream);
